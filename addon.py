@@ -84,13 +84,19 @@ _PLAT_PROXIES = ({"http": _PROXY_URL, "https": _PROXY_URL} if _PROXY_URL else No
 # Free proxies are untrusted intermediaries; platform calls are read-only
 # catalog fetches and the anonymous token re-bootstraps on failure, which
 # bounds the blast radius of a hostile exit.
-_FREE_POOL_SRC = os.environ.get(
-    "MOVIEBOX_PROXY_SOURCE",
+_DEFAULT_POOL_SRCS = [
     "https://api.proxyscrape.com/v4/free-proxy-list/get"
     "?request=display_proxies&proxy_format=protocolipport&format=text",
-).strip()
+    "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt",
+    "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt",
+    "https://raw.githubusercontent.com/clarketm/proxy-list/master/proxy-list-raw.txt",
+]
+_RAW_POOL_SRC = os.environ.get("MOVIEBOX_PROXY_SOURCE", "").strip()
+_FREE_POOL_SRCS = ([u.strip() for u in _RAW_POOL_SRC.split(",") if u.strip()]
+                   if _RAW_POOL_SRC else _DEFAULT_POOL_SRCS)
 _FREE_POOL = [[]]                   # alive free proxies (auto-refreshed)
 _FREE_POOL_TS = [0.0]               # last refresh start (throttle: 6 min)
+_FREE_POOL_INFO = {}                # last refresh summary (shown by /health)
 _FREE_POOL_LOCK = threading.Lock()
 _FREE_POOL_ON = [False]             # enabled only when run as a server
 # v1.6.9 pool learning: dead (connect-failed) exits are benched 10 min,
@@ -219,18 +225,40 @@ def _platform_probe(u, timeout=8):
     except Exception:
         return "dead", None
 
+def _fetch_proxy_list(url):
+    """One public proxy list -> normalized http:// URLs (bad source = empty)."""
+    out = []
+    try:
+        r = requests.get(url, timeout=10)
+        if r.status_code >= 400:
+            return out
+        for line in r.text.replace("\r", "").splitlines():
+            u = line.strip()
+            if u.startswith("http://"):
+                out.append(u)
+            elif ("://" not in u
+                  and re.match(r"^\d{1,3}(\.\d{1,3}){3}:\d+$", u)):
+                out.append("http://" + u)
+    except Exception:
+        pass
+    return out
+
+
 def _free_pool_refresh():
-    """Fetch the public list, sample http:// entries, platform-probe them,
-    cache the 20 FASTEST platform-good exits and seed their training
+    """Fetch public proxy lists, sample http:// entries, platform-probe them,
+    cache the 25 FASTEST platform-good exits and seed their training
     records with the measured probe latency."""
     now = time.time()
-    if (not _FREE_POOL_SRC) or (now - _FREE_POOL_TS[0] < 240):
+    gap = 240 if _FREE_POOL[0] else 60
+    if (not _FREE_POOL_SRCS) or (now - _FREE_POOL_TS[0] < gap):
         return
     _FREE_POOL_TS[0] = now
+    t0 = time.time()
     try:
-        r = requests.get(_FREE_POOL_SRC, timeout=20)
-        cand = [u.strip() for u in r.text.replace("\r", "").splitlines()
-                if u.strip().startswith("http://")]
+        with ThreadPoolExecutor(max_workers=len(_FREE_POOL_SRCS)) as ex:
+            chunks = list(ex.map(_fetch_proxy_list, _FREE_POOL_SRCS))
+        cand = list(dict.fromkeys(u for chunk in chunks for u in chunk))
+        fetched = len(cand)
         cand = random.sample(cand, min(240, len(cand))) if cand else []
 
         def _probe_batch(batch):
@@ -258,8 +286,17 @@ def _free_pool_refresh():
                 st["ok"] += 1
                 st["lat"] = ms if st["lat"] is None else int(0.6 * st["lat"] + 0.4 * ms)
                 _POOL_BAD.pop(u, None)
-    except Exception:
-        pass                            # keep the previous pool; retry next cycle
+        _FREE_POOL_INFO.clear()
+        _FREE_POOL_INFO.update({"t": time.strftime("%H:%M:%S"),
+                                "sources": len(_FREE_POOL_SRCS),
+                                "fetched": fetched, "probed": len(cand),
+                                "alive": len(alive[:25]),
+                                "ms": int((time.time() - t0) * 1000)})
+    except Exception as e:
+        _FREE_POOL_INFO.clear()
+        _FREE_POOL_INFO.update({"t": time.strftime("%H:%M:%S"),
+                                "sources": len(_FREE_POOL_SRCS),
+                                "error": str(e)[:80]})
 
 def _pool_train_once():
     """One training pass: platform-probe every current pool member in
@@ -285,7 +322,7 @@ def _pool_train_loop():
     """Trainer daemon: one pass every 90s."""
     while True:
         try:
-            if _FREE_POOL_ON[0] and _FREE_POOL_SRC:
+            if _FREE_POOL_ON[0] and _FREE_POOL_SRCS:
                 _pool_train_once()
         except Exception:
             pass
@@ -297,7 +334,7 @@ def _free_pool_loop():
             _free_pool_refresh()
         except Exception:
             pass
-        time.sleep(240)
+        time.sleep(30)
 # Scrape.do egress fallback (v1.6.5): platform calls go DIRECT first; on the
 # IP-flag signature (HTTP 403/406) the endpoint family is re-routed through
 # Scrape.do's rotating residential exits for 30 minutes, after which direct
@@ -2465,11 +2502,10 @@ def _resolve_entry(pair, se, ep, ctype, title, year, caps=None):
         cands = [c for c in (pi.get("streams") or [])
                  if _ugc_real(c) or (stream_format(c) == "dash"
                                      and c.get("signCookie"))]
-        for candidate in _cap_rows(cands):
-            play = candidate
-            break
-        if not play:
-            return None            # only the decoy is on offer for this one
+        cands = _cap_rows(cands)
+        if not cands:
+            return None            # only the decoy / above-1080p is on offer
+        play = cands[0]
     target = playback_target(play, sid, use_se, use_ep)
     if not target:
         return None
@@ -2641,19 +2677,37 @@ def _h5_token(force=False):
         h = _h5_headers()
         h["X-Client-Token"] = ctoken
         h["Authorization"] = ""
-        try:
-            kw = {"proxies": _PLAT_PROXIES} if _PLAT_PROXIES else {}
-            r = requests.post(H5_API + "/wefeed-h5api-bff/subject/search-suggest",
-                              headers=h, data=json.dumps({"keyword": "a", "perPage": 10}),
-                              timeout=8, **kw)
+        body = json.dumps({"keyword": "a", "perPage": 10})
+        if _PLAT_PROXIES:
+            modes = [("plat", 8)]
+        else:
+            modes = [("direct", 8)]
+            if _pool_all():
+                modes += [("pool", 4)] * 2
+        for mode, timeout in modes:
+            kw = {}
+            if mode == "plat":
+                kw["proxies"] = _PLAT_PROXIES
+            elif mode == "pool":
+                kw["proxies"] = _pool_pick(spread=True)
+            try:
+                r = requests.post(H5_API + "/wefeed-h5api-bff/subject/search-suggest",
+                                  headers=h, data=body, timeout=timeout, **kw)
+            except Exception:
+                if mode == "pool":
+                    _pool_note("dead")
+                continue
+            if mode == "pool":
+                if r.status_code < 400:
+                    _pool_note("good")
+                elif r.status_code in (403, 406):
+                    _pool_note("block")
             xu = r.headers.get("x-user") or ""
             if xu:
                 tok = json.loads(xu).get("token") or ""
                 if tok:
                     _H5_TOKEN[0], _H5_TOKEN[1] = tok, now
                     return tok
-        except Exception:
-            pass
         return _H5_TOKEN[0]
 
 
@@ -2675,46 +2729,46 @@ def _h5_http(method, path, headers, body, timeout, mode):
         return _sd_fetch(method, url, headers, data, timeout=timeout)
     if mode == "pool":
         return requests.request(method, url, headers=headers, data=data,
-                                timeout=min(timeout, 6), proxies=_pool_pick(spread=True))
+                                timeout=min(timeout, 4), proxies=_pool_pick(spread=True))
     kw = {"proxies": _PLAT_PROXIES} if _PLAT_PROXIES else {}
     return requests.request(method, url, headers=headers, data=data,
                             timeout=timeout, **kw)
 
 
+def _h5_plan(mode):
+    """Egress steps for one fallback mode: pool exits first, then Scrape.do
+    when its token is set, then direct."""
+    if mode == "sd":
+        return ["sd", "direct"]
+    if mode == "pool":
+        return (["pool", "pool"] + (["sd"] if _SCRAPEDO_TOKEN else [])
+                + ["direct"])
+    return ["direct"]
+
+
 def _h5_call(path, body=None, referer=None, timeout=8):
     """One web-BFF call -> the 'data' object, or None when it did not answer.
 
-    The site's play endpoint rejects datacenter IPs (403/406) with the same
-    platform flag as the mobile API. Calls go direct first; on that signature
-    the endpoint family is re-routed through the proxy pool / Scrape.do for
-    30 minutes, so a deployed server gets the same fast direct-CDN cards as
-    localhost instead of falling back to the slow video proxy.
+    The site's play endpoint rejects datacenter IPs (403/406). Calls go
+    direct first; on that signature the endpoint family switches to the
+    proxy pool / Scrape.do for 30 minutes, so a deployed server still gets
+    fast direct-CDN cards instead of the slow video proxy.
     """
     t0 = time.time()
-    used_fallback = _sd_forced(path)
-    mode = (_h5_pick_mode() if used_fallback else "direct") or "direct"
-    refreshed = False
-    auth_retry = 1
-    pool_left = 2
-    sd_left = 1 if _SCRAPEDO_TOKEN else 0
-    while time.time() - t0 <= min(10.0, timeout + 2.0):
+    limit = min(10.0, timeout + 2.0)
+    fb_used = _sd_forced(path)
+    fb = _h5_pick_mode() if fb_used else None
+    plan = _h5_plan(fb) if fb else ["direct"]
+    i, refreshed = 0, False
+    bad = (403, 406, 429, 500, 502, 503, 504)
+    while i < len(plan) and time.time() - t0 <= limit:
+        step = plan[i]
+        i += 1
         tok = _h5_token(force=refreshed)
         refreshed = False
         h = _h5_headers(referer)
         if tok:
             h["Authorization"] = "Bearer " + tok
-        if mode == "sd":
-            if sd_left <= 0:
-                mode = "direct"
-                continue
-            step, sd_left = "sd", sd_left - 1
-        elif mode == "pool":
-            if pool_left <= 0:
-                mode = "sd" if sd_left else "direct"
-                continue
-            step, pool_left = "pool", pool_left - 1
-        else:
-            step = "direct"
         try:
             r = _h5_http("POST" if body is not None else "GET", path, h,
                          body, timeout, step)
@@ -2722,38 +2776,39 @@ def _h5_call(path, body=None, referer=None, timeout=8):
             if step == "pool":
                 _pool_note("dead")
                 continue
-            if step == "direct" and not used_fallback:
+            if step == "direct" and not fb_used:
                 fb = _h5_pick_mode()
                 if fb:
-                    mode, used_fallback = fb, True
+                    fb_used = True
                     _sd_mark(path)
+                    plan[i:i] = _h5_plan(fb)
                     continue
             return None
         code = r.status_code
-        if step == "pool" and code in (403, 406, 429, 500, 502, 503, 504):
-            _pool_note("block" if code in (403, 406) else "dead")
-            continue
-        if step == "pool" and code < 400:
-            _pool_note("good")
-        if step == "sd" and code >= 400:
-            if mode == "sd":
-                mode = "direct"
+        if step == "pool":
+            if code in bad:
+                _pool_note("block" if code in (403, 406) else "dead")
                 continue
-            return None
-        if code in (401, 403) and auth_retry > 0:
-            auth_retry -= 1
+            if code < 400:
+                _pool_note("good")
+        if step == "sd" and code >= 400:
+            continue
+        if code in (401, 403) and not refreshed:
             refreshed = True
-            if code == 403 and step == "direct" and not used_fallback:
+            i -= 1                     # retry this step with a fresh token
+            if code == 403 and step == "direct" and not fb_used:
                 fb = _h5_pick_mode()
                 if fb:
-                    mode, used_fallback = fb, True
+                    fb_used = True
                     _sd_mark(path)
+                    plan[i:i] = _h5_plan(fb)
             continue
-        if step == "direct" and code in (403, 406, 429, 500, 502, 503, 504) and not used_fallback:
+        if step == "direct" and code in bad and not fb_used:
             fb = _h5_pick_mode()
             if fb:
-                mode, used_fallback = fb, True
+                fb_used = True
                 _sd_mark(path)
+                plan[i:i] = _h5_plan(fb)
                 continue
         if code >= 400:
             _H5_LAST.clear()
@@ -3090,6 +3145,7 @@ def _h5_build(ctype, imdb, se, ep, meta, deadline):
             # and S1-S19): keep both and let the one with the episode win.
             entries.append((lang, dsid, ddp, subj_title))
     if not entries:
+        ex.shutdown(wait=False)
         return None
     entries.sort(key=lambda e: language_rank(e[0]))
     entries = entries[:20]
@@ -3141,27 +3197,23 @@ def _h5_build(ctype, imdb, se, ep, meta, deadline):
             pass
         h264 = [r for r in streams if _is_h264(r)]
         usable = h264 or streams
-        best = max(usable, key=lambda r: quality_height(
+        row = max(usable, key=lambda r: quality_height(
             extract_quality(r.get("resolutions"))))
-        # Keep the card list useful without flooding Stremio with copies of
-        # the same dub: exactly one card per language, always the highest
-        # available quality for that language. If 1080p exists, do not also
-        # expose its 720p/480p copies.
-        picks = [best]
-        for row in picks:
-            card = _h5_card(row, sid, dp, lang, stitle, title, ctype, se,
-                            use_se, use_ep)
-            if not card:
-                continue
-            lq = (lang, extract_quality(row.get("resolutions")))
-            if lq in seen_lang_q:      # one card per language and quality
-                continue
-            seen_lang_q.add(lq)
-            ckey = (card["name"], card["description"])
-            if ckey in seen_cards:
-                continue
-            seen_cards.add(ckey)
-            cards.append(card)
+        # One card per language: its best available quality (already capped
+        # at 1080p by _h5_streams).
+        card = _h5_card(row, sid, dp, lang, stitle, title, ctype, se,
+                        use_se, use_ep)
+        if not card:
+            continue
+        lq = (lang, extract_quality(row.get("resolutions")))
+        if lq in seen_lang_q:          # one card per language and quality
+            continue
+        seen_lang_q.add(lq)
+        ckey = (card["name"], card["description"])
+        if ckey in seen_cards:
+            continue
+        seen_cards.add(ckey)
+        cards.append(card)
     if not cards:
         if not complete:
             res = _H5Cards()
@@ -3881,6 +3933,7 @@ class Handler(BaseHTTPRequestHandler):
                 "free_pool": len(_pool_all()),
                 "free_pool_healthy": len(_pool_healthy()),
                 "free_pool_enabled": _FREE_POOL_ON[0],
+                "free_pool_last": dict(_FREE_POOL_INFO),
                 "last_platform_error": dict(_PLAT_LAST),
                 "scrape_do": bool(_SCRAPEDO_TOKEN),
                 "scrape_do_credits": _SD_CREDITS[0],
