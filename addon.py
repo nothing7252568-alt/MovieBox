@@ -50,7 +50,7 @@ import requests
 # --------------------------------------------------------------------------
 # 1. config — branding, hosts, tuning
 # --------------------------------------------------------------------------
-VERSION = "1.3.4"
+VERSION = "1.3.5"
 BRAND = "MovieBox"
 PORT = int(os.environ.get("PORT", "7000"))
 PUBLIC_URL = os.environ.get("MOVIEBOX_PUBLIC_URL", "").rstrip("/")
@@ -111,6 +111,8 @@ _POOL_REBUILD_TS = [0.0]            # last dry-pool rebuild spawn
 # success/fail counts + EWMA latency (ms). Picks prefer reliable-and-fast
 # exits; the background trainer keeps records fresh even without traffic.
 _POOL_STATS = {}                     # url -> {"ok": n, "fail": n, "lat": ms}
+_H5_PROXY = [None]                   # last exit that answered the web BFF
+_H5_POOL = [[]]                      # exits verified on the H5 token handshake
 
 def _pool_all():
     """Fallback pool: the auto-refreshed FREE pool is PRIMARY (user
@@ -189,6 +191,8 @@ def _pool_note(kind, ms=None):
     # or one bad probe empties the whole pool on a slow host.
     dur = 240 if kind == "dead" else 1800   # blocked exits: 30 min
     with _FREE_POOL_LOCK:
+        if _H5_PROXY[0] == u:
+            _H5_PROXY[0] = None
         _POOL_BAD[u] = max(_POOL_BAD.get(u, 0.0), now + dur)
         if _POOL_STICKY[0] == u:
             _POOL_STICKY[0] = None
@@ -286,11 +290,44 @@ def _free_pool_refresh():
                 st["ok"] += 1
                 st["lat"] = ms if st["lat"] is None else int(0.6 * st["lat"] + 0.4 * ms)
                 _POOL_BAD.pop(u, None)
+        # Verify which exits can mint the H5 web-BFF token; mobile-good exits
+        # are not always accepted by the web BFF.
+        h5 = []
+        if cand:
+            ex = ThreadPoolExecutor(max_workers=min(40, len(cand)))
+            futs = {ex.submit(_h5_probe, u, 4): u for u in cand}
+            deadline = time.time() + 20
+            try:
+                while futs:
+                    left = deadline - time.time()
+                    if left <= 0:
+                        break
+                    done, _ = wait(futs, timeout=left,
+                                   return_when=FIRST_COMPLETED)
+                    if not done:
+                        break
+                    for f in done:
+                        futs.pop(f, None)
+                        try:
+                            res = f.result()
+                        except Exception:
+                            continue
+                        if res:
+                            h5.append(res)
+            finally:
+                for f in futs:
+                    f.cancel()
+                ex.shutdown(wait=False)
+        h5.sort(key=lambda x: x[2])
+        with _FREE_POOL_LOCK:
+            _H5_POOL[0] = [u for u, _, _ in h5[:12]]
+            if _H5_POOL[0]:
+                _H5_PROXY[0] = _H5_POOL[0][0]
         _FREE_POOL_INFO.clear()
         _FREE_POOL_INFO.update({"t": time.strftime("%H:%M:%S"),
                                 "sources": len(_FREE_POOL_SRCS),
                                 "fetched": fetched, "probed": len(cand),
-                                "alive": len(alive[:25]),
+                                "alive": len(alive[:25]), "h5": len(_H5_POOL[0]),
                                 "ms": int((time.time() - t0) * 1000)})
     except Exception as e:
         _FREE_POOL_INFO.clear()
@@ -2649,6 +2686,7 @@ H5_SITE = SITES["moviebox"]
 H5_UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
          "Chrome/152.0.0.0 Safari/537.36")
 _H5_TOKEN = [None, 0.0]          # anonymous JWT + its mint time (6h)
+_H5_TOKEN_FAIL = [0.0]           # last failed token discovery (10s cooldown)
 _H5_LCK = threading.Lock()
 _H5_SEARCH = {}                  # keyword -> items (10 min)
 _H5_DETAIL = {}                  # detailPath -> subject (30 min)
@@ -2666,48 +2704,98 @@ def _h5_headers(referer=None):
             "Origin": H5_SITE, "Referer": referer or (H5_SITE + "/")}
 
 
-def _h5_token(force=False):
-    """Anonymous JWT for the web BFF (same handshake the site's page uses)."""
-    with _H5_LCK:
-        now = time.time()
-        if not force and _H5_TOKEN[0] and now - _H5_TOKEN[1] < 6 * 3600:
-            return _H5_TOKEN[0]
-        ts = int(now)
-        ctoken = "%d,%s" % (ts, hashlib.md5(str(ts)[::-1].encode()).hexdigest())
-        h = _h5_headers()
-        h["X-Client-Token"] = ctoken
-        h["Authorization"] = ""
-        body = json.dumps({"keyword": "a", "perPage": 10})
-        if _PLAT_PROXIES:
-            modes = [("plat", 8)]
-        else:
-            modes = [("direct", 8)]
-            if _pool_all():
-                modes += [("pool", 4)] * 2
-        for mode, timeout in modes:
-            kw = {}
-            if mode == "plat":
-                kw["proxies"] = _PLAT_PROXIES
-            elif mode == "pool":
-                kw["proxies"] = _pool_pick(spread=True)
-            try:
-                r = requests.post(H5_API + "/wefeed-h5api-bff/subject/search-suggest",
-                                  headers=h, data=body, timeout=timeout, **kw)
-            except Exception:
-                if mode == "pool":
-                    _pool_note("dead")
-                continue
-            if mode == "pool":
-                if r.status_code < 400:
-                    _pool_note("good")
-                elif r.status_code in (403, 406):
-                    _pool_note("block")
+def _h5_probe(u=None, timeout=4):
+    """Mint an H5 token through exit `u` (None = direct).
+    Returns (u, token, ms) on success, else None."""
+    t0 = time.time()
+    ts = int(t0)
+    ctoken = "%d,%s" % (ts, hashlib.md5(str(ts)[::-1].encode()).hexdigest())
+    h = _h5_headers()
+    h["X-Client-Token"] = ctoken
+    h["Authorization"] = ""
+    body = json.dumps({"keyword": "a", "perPage": 10})
+    kw = {"proxies": {"http": u, "https": u}} if u else {}
+    try:
+        r = requests.post(H5_API + "/wefeed-h5api-bff/subject/search-suggest",
+                          headers=h, data=body, timeout=timeout, **kw)
+        if r.status_code < 400:
             xu = r.headers.get("x-user") or ""
             if xu:
                 tok = json.loads(xu).get("token") or ""
                 if tok:
-                    _H5_TOKEN[0], _H5_TOKEN[1] = tok, now
-                    return tok
+                    return (u, tok, int((time.time() - t0) * 1000))
+    except Exception:
+        pass
+    return None
+
+
+def _h5_token(force=False):
+    """Anonymous JWT for the web BFF (same handshake the site's page uses).
+
+    A blocked server IP answers 406 here; token minting then tests the free
+    pool exits in parallel and remembers the first exit that answers, so
+    later H5 calls ride that one exit instead of re-rolling dead proxies.
+    """
+    with _H5_LCK:
+        now = time.time()
+        if not force and _H5_TOKEN[0] and now - _H5_TOKEN[1] < 6 * 3600:
+            return _H5_TOKEN[0]
+        if not force and now - _H5_TOKEN_FAIL[0] < 10:
+            return _H5_TOKEN[0]
+
+        # Direct (or MOVIEBOX_PROXY) first: cheap when the IP is not blocked.
+        plat_url = (_PLAT_PROXIES or {}).get("http")
+        res = _h5_probe(plat_url, 4)
+        if res:
+            tok = res[1]
+            _H5_PROXY[0] = None
+            _H5_TOKEN[0], _H5_TOKEN[1] = tok, now
+            _H5_TOKEN_FAIL[0] = 0.0
+            return tok
+
+        # Parallel exit discovery: test every known pool proxy at once.
+        bad = {u for u, t in _POOL_BAD.items() if t > now}
+        urls = []
+        for src in (_H5_POOL[0], _pool_all()):
+            for u in src:
+                if u and u not in urls and u not in bad:
+                    urls.append(u)
+        hp = _H5_PROXY[0]
+        if hp and hp in urls:
+            urls.remove(hp)
+            urls.insert(0, hp)
+        if plat_url and plat_url not in urls and plat_url not in bad:
+            urls.insert(0, plat_url)
+        if urls:
+            ex = ThreadPoolExecutor(max_workers=min(32, len(urls)))
+            futs = {ex.submit(_h5_probe, u, 4): u for u in urls}
+            deadline = time.time() + 6.0
+            try:
+                while futs:
+                    left = deadline - time.time()
+                    if left <= 0:
+                        break
+                    done, _ = wait(futs, timeout=left,
+                                   return_when=FIRST_COMPLETED)
+                    if not done:
+                        break
+                    for f in done:
+                        futs.pop(f, None)
+                        try:
+                            res = f.result()
+                        except Exception:
+                            continue
+                        if res:
+                            u, tok, ms = res
+                            _H5_PROXY[0] = u
+                            _H5_TOKEN[0], _H5_TOKEN[1] = tok, now
+                            _H5_TOKEN_FAIL[0] = 0.0
+                            return tok
+            finally:
+                for f in futs:
+                    f.cancel()
+                ex.shutdown(wait=False)
+        _H5_TOKEN_FAIL[0] = time.time()
         return _H5_TOKEN[0]
 
 
@@ -2728,8 +2816,19 @@ def _h5_http(method, path, headers, body, timeout, mode):
     if mode == "sd":
         return _sd_fetch(method, url, headers, data, timeout=timeout)
     if mode == "pool":
+        now = time.time()
+        with _FREE_POOL_LOCK:
+            hp = _H5_PROXY[0]
+            if hp and _POOL_BAD.get(hp, 0.0) > now:
+                _H5_PROXY[0] = hp = None
+        if hp:
+            px = {"http": hp, "https": hp}
+            _POOL_TLS.url = hp
+            _POOL_TLS.t_req = now
+        else:
+            px = _pool_pick(spread=True)
         return requests.request(method, url, headers=headers, data=data,
-                                timeout=min(timeout, 4), proxies=_pool_pick(spread=True))
+                                timeout=min(timeout, 4), proxies=px)
     kw = {"proxies": _PLAT_PROXIES} if _PLAT_PROXIES else {}
     return requests.request(method, url, headers=headers, data=data,
                             timeout=timeout, **kw)
@@ -2790,7 +2889,10 @@ def _h5_call(path, body=None, referer=None, timeout=8):
                 _pool_note("block" if code in (403, 406) else "dead")
                 continue
             if code < 400:
+                used = getattr(_POOL_TLS, "url", None)
                 _pool_note("good")
+                if used:
+                    _H5_PROXY[0] = used
         if step == "sd" and code >= 400:
             continue
         if code in (401, 403) and not refreshed:
