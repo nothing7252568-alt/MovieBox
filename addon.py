@@ -124,11 +124,14 @@ def _pool_healthy():
     now = time.time()
     return [u for u in _pool_all() if _POOL_BAD.get(u, 0.0) <= now]
 
-def _pool_pick():
+def _pool_pick(spread=False):
     """Pool URL as a requests proxies= dict, TRAINED: prefers the sticky
     good exit, then the best-scored healthy exits (Laplace-smoothed
     success rate blended with EWMA latency), avoids benched URLs, falls
-    back to anything when the whole pool is benched."""
+    back to anything when the whole pool is benched.
+
+    spread=True ignores the sticky exit: a parallel batch (for example all
+    language play calls at once) must not pile onto one free proxy."""
     now = time.time()
     with _FREE_POOL_LOCK:
         sticky = _POOL_STICKY[0] if _POOL_STICKY[1] > now else None
@@ -144,7 +147,7 @@ def _pool_pick():
         return quality * (4000.0 / max(lat, 250))
 
     u = None
-    if sticky and (sticky in healthy or (sticky in allp and not healthy)):
+    if sticky and not spread and (sticky in healthy or (sticky in allp and not healthy)):
         u = sticky
     elif healthy:
         ranked = sorted(healthy, key=_score, reverse=True)
@@ -1906,6 +1909,23 @@ def quality_height(quality):
     return int(match.group(1)) if match else 0
 
 
+_MAX_QUALITY_HEIGHT = 1080
+
+
+def _cap_rows(rows):
+    """Keep only rows up to 1080p (the highest card offered). Rows with no
+    stated quality stay; everything above 1080p is dropped."""
+    out = []
+    for row in (rows or []):
+        if not row:
+            continue
+        height = quality_height(extract_quality((row or {}).get("resolutions")))
+        if height and height > _MAX_QUALITY_HEIGHT:
+            continue
+        out.append(row)
+    return out
+
+
 _SOURCE_TYPES = (
     (r"\bweb[\s._-]?dl\b", "WEB-DL"),
     (r"\bweb[\s._-]?rip\b", "WEBRip"),
@@ -2333,6 +2353,7 @@ def _ugc_sources(sid, se=0, ep=0):
             out.append(row)
     out.sort(key=lambda r: -quality_height(
         extract_quality(r.get("resolutions"))))
+    out = _cap_rows(out)
     seen, uniq = set(), []
     for row in out:                    # one entry per quality, best first
         quality = extract_quality(row.get("resolutions"))
@@ -2441,11 +2462,12 @@ def _resolve_entry(pair, se, ep, ctype, title, year, caps=None):
         pi = _cached_play(sid, se if series else None, ep if series else None)
         if not pi:
             return None
-        for candidate in (pi.get("streams") or []):
-            if _ugc_real(candidate) or (stream_format(candidate) == "dash"
-                                        and candidate.get("signCookie")):
-                play = candidate
-                break
+        cands = [c for c in (pi.get("streams") or [])
+                 if _ugc_real(c) or (stream_format(c) == "dash"
+                                     and c.get("signCookie"))]
+        for candidate in _cap_rows(cands):
+            play = candidate
+            break
         if not play:
             return None            # only the decoy is on offer for this one
     target = playback_target(play, sid, use_se, use_ep)
@@ -2620,9 +2642,10 @@ def _h5_token(force=False):
         h["X-Client-Token"] = ctoken
         h["Authorization"] = ""
         try:
+            kw = {"proxies": _PLAT_PROXIES} if _PLAT_PROXIES else {}
             r = requests.post(H5_API + "/wefeed-h5api-bff/subject/search-suggest",
                               headers=h, data=json.dumps({"keyword": "a", "perPage": 10}),
-                              timeout=8)
+                              timeout=8, **kw)
             xu = r.headers.get("x-user") or ""
             if xu:
                 tok = json.loads(xu).get("token") or ""
@@ -2634,27 +2657,109 @@ def _h5_token(force=False):
         return _H5_TOKEN[0]
 
 
+def _h5_pick_mode():
+    """Fallback egress for blocked web-BFF calls: proxy pool first, then
+    Scrape.do when its token is set. None = no fallback configured."""
+    if _pool_all():
+        return "pool"
+    if _SCRAPEDO_TOKEN:
+        return "sd"
+    return None
+
+
+def _h5_http(method, path, headers, body, timeout, mode):
+    """One web-BFF HTTP call through the chosen egress."""
+    url = H5_API + path
+    data = json.dumps(body) if body is not None else None
+    if mode == "sd":
+        return _sd_fetch(method, url, headers, data, timeout=timeout)
+    if mode == "pool":
+        return requests.request(method, url, headers=headers, data=data,
+                                timeout=min(timeout, 6), proxies=_pool_pick(spread=True))
+    kw = {"proxies": _PLAT_PROXIES} if _PLAT_PROXIES else {}
+    return requests.request(method, url, headers=headers, data=data,
+                            timeout=timeout, **kw)
+
+
 def _h5_call(path, body=None, referer=None, timeout=8):
-    """One web-BFF call -> the 'data' object, or None when it did not answer."""
-    for attempt in (0, 1):
-        tok = _h5_token(force=(attempt > 0))
+    """One web-BFF call -> the 'data' object, or None when it did not answer.
+
+    The site's play endpoint rejects datacenter IPs (403/406) with the same
+    platform flag as the mobile API. Calls go direct first; on that signature
+    the endpoint family is re-routed through the proxy pool / Scrape.do for
+    30 minutes, so a deployed server gets the same fast direct-CDN cards as
+    localhost instead of falling back to the slow video proxy.
+    """
+    t0 = time.time()
+    used_fallback = _sd_forced(path)
+    mode = (_h5_pick_mode() if used_fallback else "direct") or "direct"
+    refreshed = False
+    auth_retry = 1
+    pool_left = 2
+    sd_left = 1 if _SCRAPEDO_TOKEN else 0
+    while time.time() - t0 <= min(10.0, timeout + 2.0):
+        tok = _h5_token(force=refreshed)
+        refreshed = False
         h = _h5_headers(referer)
         if tok:
             h["Authorization"] = "Bearer " + tok
+        if mode == "sd":
+            if sd_left <= 0:
+                mode = "direct"
+                continue
+            step, sd_left = "sd", sd_left - 1
+        elif mode == "pool":
+            if pool_left <= 0:
+                mode = "sd" if sd_left else "direct"
+                continue
+            step, pool_left = "pool", pool_left - 1
+        else:
+            step = "direct"
         try:
-            if body is None:
-                r = requests.get(H5_API + path, headers=h, timeout=timeout)
-            else:
-                r = requests.post(H5_API + path, headers=h,
-                                  data=json.dumps(body), timeout=timeout)
+            r = _h5_http("POST" if body is not None else "GET", path, h,
+                         body, timeout, step)
         except requests.RequestException:
+            if step == "pool":
+                _pool_note("dead")
+                continue
+            if step == "direct" and not used_fallback:
+                fb = _h5_pick_mode()
+                if fb:
+                    mode, used_fallback = fb, True
+                    _sd_mark(path)
+                    continue
             return None
-        if r.status_code in (401, 403) and attempt == 0:
-            continue                      # stale token: mint a fresh one, retry
-        if r.status_code >= 400:
+        code = r.status_code
+        if step == "pool" and code in (403, 406, 429, 500, 502, 503, 504):
+            _pool_note("block" if code in (403, 406) else "dead")
+            continue
+        if step == "pool" and code < 400:
+            _pool_note("good")
+        if step == "sd" and code >= 400:
+            if mode == "sd":
+                mode = "direct"
+                continue
+            return None
+        if code in (401, 403) and auth_retry > 0:
+            auth_retry -= 1
+            refreshed = True
+            if code == 403 and step == "direct" and not used_fallback:
+                fb = _h5_pick_mode()
+                if fb:
+                    mode, used_fallback = fb, True
+                    _sd_mark(path)
+            continue
+        if step == "direct" and code in (403, 406, 429, 500, 502, 503, 504) and not used_fallback:
+            fb = _h5_pick_mode()
+            if fb:
+                mode, used_fallback = fb, True
+                _sd_mark(path)
+                continue
+        if code >= 400:
             _H5_LAST.clear()
-            _H5_LAST.update({"t": time.strftime("%H:%M:%S"), "s": r.status_code,
-                             "p": path[:70], "b": (r.text or "")[:50]})
+            _H5_LAST.update({"t": time.strftime("%H:%M:%S"), "s": code,
+                             "p": path[:70],
+                             "b": (getattr(r, "text", "") or "")[:50]})
             return None
         try:
             d = r.json()
@@ -2745,11 +2850,15 @@ def _h5_streams(sid, detail_path, se, ep):
     d = _h5_call("/wefeed-h5api-bff/subject/play?" + q, referer=referer, timeout=8)
     raw = (d or {}).get("streams") or []
     if not raw:
-        d = _h5_call("/wefeed-h5api-bff/subject/download?" + q, referer=referer, timeout=8)
-        raw = (d or {}).get("downloads") or []
+        d2 = _h5_call("/wefeed-h5api-bff/subject/download?" + q,
+                      referer=referer, timeout=8)
+        if d is None and d2 is None:
+            return None                 # transient: caller must retry later
+        raw = (d2 or {}).get("downloads") or []
     rows = [_h5_row(x) for x in raw]
     rows = [r for r in rows if r["url"]]
     rows.sort(key=lambda r: -quality_height(extract_quality(r.get("resolutions"))))
+    rows = _cap_rows(rows)
     seen, out = set(), []
     for r in rows:                      # one row per quality, best first
         ql = extract_quality(r.get("resolutions"))
@@ -2868,74 +2977,101 @@ def _vtt_from_url(url):
     return vtt
 
 
+class _H5Cards(list):
+    """Card list that also says whether every language was collected."""
+    complete = True
+
+
 def _h5_build(ctype, imdb, se, ep, meta, deadline):
     """All language cards for one entry from the web API. None = the web
-    path did not answer, so the caller may try the app API instead."""
+    path did not answer, so the caller may try the app API instead.
+
+    Independence calls (searches, details, play rows) run in parallel: the
+    old serial chain took 10+ round trips, so the first player request timed
+    out with no cards and only the second or third open worked. A partial
+    answer is marked complete=False so it is cached briefly and finished in
+    the background, never hidden behind a 30-minute cache.
+    """
     title = meta.get("name") or ""
     year = meta.get("year") or ""
     if not title:
         return None
     stype = 1 if ctype == "movie" else 2
-    def _merged(kw):
-        plain = _h5_search(kw) or []
-        typed = _h5_search(kw, stype) or []
-        seen, out = set(), []
-        for x in typed + plain:
-            sid = str(x.get("subjectId") or "")
-            if sid and sid not in seen:
-                seen.add(sid)
-                out.append(x)
-        return out if (plain or typed) else None
+    complete = True
 
-    items = _merged(title)
-    if items is not None and not match_subjects(items, title, year, stype, season=se):
+    def _merged_lists(lists):
+        seen, out = set(), []
+        for lst in lists:
+            for x in (lst or []):
+                sid = str(x.get("subjectId") or "")
+                if sid and sid not in seen:
+                    seen.add(sid)
+                    out.append(x)
+        return out
+
+    def _search_batch(specs):
+        if not specs:
+            return []
+        with ThreadPoolExecutor(max_workers=min(10, len(specs))) as ex:
+            return list(ex.map(lambda sp: _h5_search(sp[0], sp[1]), specs))
+
+    # Base + language searches in ONE parallel wave. Language versions are
+    # separate subjects ("MTV Roadies [Hindi]"), so they are still searched.
+    lang_specs = []
+    for word in ("Hindi", "English"):
+        for query in ("%s [%s]" % (title, word), "%s %s" % (title, word)):
+            lang_specs.append((query, 0))
+            lang_specs.append((query, stype))
+    batch = _search_batch([(title, 0), (title, stype)] + lang_specs)
+    if all(x is None for x in batch):
+        return None                 # transient egress failure
+    if any(x is None for x in batch):
+        complete = False
+    items = _merged_lists(batch)
+    matched = match_subjects(items, title, year, stype, season=se)
+    if not matched:
         for alt in _alt_titles(ctype, meta.get("tmdb")):
             if not alt or clean_title(alt).lower() == clean_title(title).lower():
                 continue
-            alt_items = _merged(alt)
-            if alt_items and match_subjects(alt_items, title, year, stype, season=se):
-                items = alt_items
+            alt_batch = _search_batch([(alt, 0), (alt, stype)])
+            if all(x is None for x in alt_batch):
+                continue
+            alt_items = _merged_lists(alt_batch)
+            alt_match = match_subjects(alt_items, title, year, stype, season=se)
+            if alt_match:
+                items, matched = alt_items, alt_match
                 break
-    matched = match_subjects(items or [], title, year, stype, season=se)
-    # Language versions are not consistently returned by a plain title
-    # search.  For example, "MTV Roadies" returns the generic Roadies entry,
-    # while the playable Hindi subject is returned by "MTV Roadies [Hindi]".
-    # Mashle has the inverse problem: the Hindi subject is a later search row
-    # and used to be lost because only the first two matches were processed.
-    # Merge explicit language searches even when the base search already
-    # matched, then run matching once over the combined subject set.
-    if items is not None:
-        merged_items = list(items)
-        seen_item_ids = {str(x.get("subjectId") or "") for x in merged_items}
-        for word in ("Hindi", "English"):
-            for query in ("%s [%s]" % (title, word),
-                          "%s %s" % (title, word)):
-                extra = _merged(query) or []
-                for item in extra:
-                    sid = str(item.get("subjectId") or "")
-                    if sid and sid not in seen_item_ids:
-                        seen_item_ids.add(sid)
-                        merged_items.append(item)
-        items = merged_items
-        matched = match_subjects(items, title, year, stype, season=se)
     if not items:
         return None
     if not matched:
         return None
     use_se = se if ctype == "series" else 0
     use_ep = ep if ctype == "series" else 0
+    matched = matched[:8]
+    ex = ThreadPoolExecutor(max_workers=12)
+    detail_futs = []
+    for item, _label in matched:
+        dp = str(item.get("detailPath") or "")
+        detail_futs.append(ex.submit(_h5_detail, dp) if dp else None)
     entries, seen = [], set()
     # A title can have separate subjects for the original, Hindi/English
     # dubs, and season ranges.  Keep enough exact matches to collect every
     # playable version; entries are deduplicated below by dub subject id.
-    for item, label in matched[:8]:
+    for (item, label), dfut in zip(matched, detail_futs):
         sid = str(item.get("subjectId") or "")
         dp = str(item.get("detailPath") or "")
         if not sid or not dp:
             continue
         subj_title = item.get("title") or title
-        detail = _h5_detail(dp) or {}
-        dubs = [d for d in (detail.get("dubs") or [])
+        detail = None
+        if dfut is not None:
+            try:
+                detail = dfut.result(timeout=max(0.1, deadline - time.time()))
+            except Exception:
+                detail = None
+            if detail is None:
+                complete = False
+        dubs = [d for d in ((detail or {}).get("dubs") or [])
                 if int(d.get("type") or 0) == 0 and d.get("subjectId")
                 and d.get("detailPath")]
         if not dubs:
@@ -2957,31 +3093,49 @@ def _h5_build(ctype, imdb, se, ep, meta, deadline):
         return None
     entries.sort(key=lambda e: language_rank(e[0]))
     entries = entries[:20]
-    ex = ThreadPoolExecutor(max_workers=12)
+    ex2 = ThreadPoolExecutor(max_workers=max(12, len(entries)))
     # each variant's own detail title is its honest season range (the Hindi
     # subject says S1-S4 while the Original says S1-S6), fetched alongside
-    det_futs = {dsid: ex.submit(_h5_detail, ddp) for _l, dsid, ddp, _t in entries}
-    futures = {ex.submit(_h5_streams, sid, dp, use_se, use_ep):
+    det_futs = {dsid: ex2.submit(_h5_detail, ddp) for _l, dsid, ddp, _t in entries}
+    futures = {ex2.submit(_h5_streams, sid, dp, use_se, use_ep):
                (lang, sid, dp, stitle)
                for lang, sid, dp, stitle in entries}
     got = []
-    for fut, ent in list(futures.items()):
+    pending = set(futures)
+    while pending:
         left = deadline - time.time()
-        if left <= 0.3:
+        if left <= 0.25:
+            complete = False
             break
-        try:
-            streams = fut.result(timeout=left)
-        except Exception:
-            continue
-        if streams:
-            got.append((ent, streams))
+        done, pending = wait(pending, timeout=left, return_when=FIRST_COMPLETED)
+        if not done:
+            complete = False
+            break
+        for fut in done:
+            ent = futures[fut]
+            try:
+                streams = fut.result()
+            except Exception:
+                complete = False
+                continue
+            if streams is None:        # transient play failure: retry later
+                complete = False
+            elif streams:
+                got.append((ent, streams))
+    if pending:
+        complete = False
     ex.shutdown(wait=False)
+    ex2.shutdown(wait=False)
     if not got:
+        if not complete:
+            res = _H5Cards()
+            res.complete = False
+            return res
         return None
     cards, seen_cards, seen_lang_q = [], set(), set()
     for (lang, sid, dp, stitle), streams in got:
         try:
-            own = det_futs[sid].result(timeout=1.0) or {}
+            own = det_futs[sid].result(timeout=max(0.05, min(1.0, deadline - time.time()))) or {}
             stitle = own.get("title") or stitle
         except Exception:
             pass
@@ -3009,28 +3163,48 @@ def _h5_build(ctype, imdb, se, ep, meta, deadline):
             seen_cards.add(ckey)
             cards.append(card)
     if not cards:
+        if not complete:
+            res = _H5Cards()
+            res.complete = False
+            return res
         return None
     # subtitles: the ORIGINAL variant carries the full track set; dub variants
-    # share it, so one caption call serves every card
+    # share it, so one caption call serves every card. Fetch with the cards,
+    # but never block the player answer for more than a moment.
+    cap_fut, cap_ex = None, None
     try:
         sub_ent = next((g for g in got if g[0][0] == "Original"), got[0])
-        caps = _h5_captions(sub_ent[0][1], sub_ent[0][2], use_se, use_ep,
-                            (sub_ent[1][0] or {}).get("id"))
-        shared = [{"url": "/subvtt/%s/%s.vtt" % (
-                       base64.urlsafe_b64encode(c["url"].encode()).decode().rstrip("="),
-                       c["lan"]),
-                   "lang": _LANG3.get(c["lan"], c["lan"]),
-                   "id": "mbx-%s" % c["lan"]}
-                  for c in caps]
-        if shared:
-            for card in cards:
-                card["subtitles"] = shared
+        vid = (sub_ent[1][0] or {}).get("id")
+        if vid:
+            cap_ex = ThreadPoolExecutor(max_workers=1)
+            cap_fut = cap_ex.submit(_h5_captions, sub_ent[0][1], sub_ent[0][2],
+                                    use_se, use_ep, vid)
     except Exception:
         pass
     cards.sort(key=stream_sort_key)
     for card in cards:
         card.pop("_sort", None)
-    return cards
+    if cap_fut is not None:
+        try:
+            caps = cap_fut.result(timeout=max(0.1, min(2.0, deadline - time.time())))
+        except Exception:
+            caps = []
+        cap_ex.shutdown(wait=False)
+        try:
+            shared = [{"url": "/subvtt/%s/%s.vtt" % (
+                           base64.urlsafe_b64encode(c["url"].encode()).decode().rstrip("="),
+                           c["lan"]),
+                       "lang": _LANG3.get(c["lan"], c["lan"]),
+                       "id": "mbx-%s" % c["lan"]}
+                      for c in caps]
+            if shared:
+                for card in cards:
+                    card["subtitles"] = shared
+        except Exception:
+            pass
+    res = _H5Cards(cards)
+    res.complete = complete
+    return res
 
 
 def build_streams(ctype, imdb, se, ep, _prewarm_next=True, _force=False,
@@ -3079,14 +3253,30 @@ def build_streams(ctype, imdb, se, ep, _prewarm_next=True, _force=False,
         h5_cards = _h5_build(ctype, imdb, se, ep, meta, deadline)
     except Exception:
         h5_cards = None
-    if h5_cards:
-        _cache_put(_STREAM_CACHE, key, h5_cards, _H5_CARD_TTL)
-        _STREAM_STALE.pop(key, None)     # signed links: never serve an old copy
-        _phase("h5")
-        if _prewarm_next and ctype == "series":
-            threading.Thread(target=_safe_build, daemon=True,
-                             args=(ctype, imdb, se, ep + 1)).start()
-        return {"streams": h5_cards}
+    if h5_cards is not None:
+        h5_complete = getattr(h5_cards, "complete", True)
+        if h5_cards:
+            # Partial answers (a slow language / one failed play call) must
+            # not hide languages for the full 30-minute cache: keep them for
+            # a minute and finish the rest behind the curtain.
+            _cache_put(_STREAM_CACHE, key, h5_cards,
+                       _H5_CARD_TTL if h5_complete else 60)
+            _STREAM_STALE.pop(key, None)  # signed links: never serve old copy
+            if not h5_complete and not _force:
+                threading.Thread(target=_finish_cards, daemon=True,
+                                 args=(ctype, imdb, se, ep, key)).start()
+            _phase("h5")
+            if _prewarm_next and ctype == "series":
+                threading.Thread(target=_safe_build, daemon=True,
+                                 args=(ctype, imdb, se, ep + 1)).start()
+            return {"streams": h5_cards}
+        if not h5_complete:
+            # Web API reachable but every play call ran out of time: finish
+            # with a long budget in the background for the next open.
+            if not _force:
+                threading.Thread(target=_finish_cards, daemon=True,
+                                 args=(ctype, imdb, se, ep, key)).start()
+            return {"streams": [], "message": "loading — try again"}
     stype = 1 if ctype == "movie" else 2
     subs = _cached_search(title, stype)
     if subs is None:
