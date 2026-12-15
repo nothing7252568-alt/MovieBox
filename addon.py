@@ -50,7 +50,7 @@ import requests
 # --------------------------------------------------------------------------
 # 1. config — branding, hosts, tuning
 # --------------------------------------------------------------------------
-VERSION = "1.3.3"
+VERSION = "1.3.4"
 BRAND = "MovieBox"
 PORT = int(os.environ.get("PORT", "7000"))
 PUBLIC_URL = os.environ.get("MOVIEBOX_PUBLIC_URL", "").rstrip("/")
@@ -387,9 +387,9 @@ START = time.time()
 # STREAM_PROXY=on: cards point at /proxy/<token>, which forwards the byte
 # stream (Range, 206, Content-Range, redirects) to the CDN with the source's
 # headers. Use it only for CDNs that reject direct client access.
-STREAM_PROXY = os.environ.get("STREAM_PROXY", "auto").strip().lower()
+STREAM_PROXY = os.environ.get("STREAM_PROXY", "off").strip().lower()
 STREAM_PROXY_ON = STREAM_PROXY in ("on", "1", "true", "yes")
-# auto (default): proxy ONLY the CDNs that refuse a normal player request.
+# auto: proxy ONLY the CDNs that refuse a normal player request.
 # bcdn.hakunaymatata.com answers 428 to every User-Agent but the app's and 429
 # to any Referer, so a direct URL can never play in Stremio/Nuvio/VLC. Those
 # files ride /proxy, which sends the app UA itself. STREAM_PROXY=off restores

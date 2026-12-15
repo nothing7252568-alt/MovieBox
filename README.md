@@ -57,7 +57,7 @@ for 10, and an expired link is never handed to the player.
 | `PORT` | `7000` | server port |
 | `MOVIEBOX_PUBLIC_URL` | — | enables the anti-sleep keep-alive |
 | `TMDB_API_KEY` | shared key | IMDb resolution fallback |
-| `STREAM_PROXY` | `auto` | `auto` = proxy only CDNs that reject players, `on` = proxy all, `off` = direct URLs (web-API cards are always direct) |
+| `STREAM_PROXY` | `off` | `off` = direct URLs, `auto` = proxy only CDNs that reject players, `on` = proxy all (web-API cards are always direct) |
 | `MOVIEBOX_PROXY` | — | optional egress proxy for platform API calls |
 | `MOVIEBOX_PROXY_LIST` | — | comma-separated egress proxy pool |
 | `MOVIEBOX_PROXY_SOURCE` | public list | URL of the auto-refreshed free proxy list |
