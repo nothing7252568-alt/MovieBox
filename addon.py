@@ -50,7 +50,7 @@ import requests
 # --------------------------------------------------------------------------
 # 1. config — branding, hosts, tuning
 # --------------------------------------------------------------------------
-VERSION = "1.3.5"
+VERSION = "1.8.0"
 BRAND = "MovieBox"
 PORT = int(os.environ.get("PORT", "7000"))
 PUBLIC_URL = os.environ.get("MOVIEBOX_PUBLIC_URL", "").rstrip("/")
@@ -89,30 +89,48 @@ _DEFAULT_POOL_SRCS = [
     "?request=display_proxies&proxy_format=protocolipport&format=text",
     "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt",
     "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt",
+    "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/http/data.txt",
+    "https://raw.githubusercontent.com/proxmint/free-proxy-list/main/proxies/http.txt",
+    "https://raw.githubusercontent.com/zloi-user/hideip.me/main/http.txt",
+    "https://raw.githubusercontent.com/jetkai/proxy-list/main/online-proxies/txt/proxies-http.txt",
+    "https://raw.githubusercontent.com/sunny9577/proxy-scraper/master/proxies.txt",
     "https://raw.githubusercontent.com/clarketm/proxy-list/master/proxy-list-raw.txt",
 ]
 _RAW_POOL_SRC = os.environ.get("MOVIEBOX_PROXY_SOURCE", "").strip()
 _FREE_POOL_SRCS = ([u.strip() for u in _RAW_POOL_SRC.split(",") if u.strip()]
                    if _RAW_POOL_SRC else _DEFAULT_POOL_SRCS)
 _FREE_POOL = [[]]                   # alive free proxies (auto-refreshed)
-_FREE_POOL_TS = [0.0]               # last refresh start (throttle: 6 min)
+_FREE_POOL_TS = [0.0]               # last refresh start (throttle: 4 min)
 _FREE_POOL_INFO = {}                # last refresh summary (shown by /health)
 _FREE_POOL_LOCK = threading.Lock()
 _FREE_POOL_ON = [False]             # enabled only when run as a server
-# v1.6.9 pool learning: dead (connect-failed) exits are benched 10 min,
-# platform-blocked (403/406) exits 15 min; a working exit becomes sticky
-# for 90s so a stream chain (search -> dubs -> play-info xN) rides ONE
-# good exit instead of re-rolling dead dice on every call.
+# Pool settings mirror the proven NETHEX bench: 9 public lists, 300 sample,
+# boot target 48, bench cap 120, 20 concurrent probes (v1.8.0).
+_POOL_BENCH_MAX = max(32, int(os.environ.get("MOVIEBOX_BENCH_MAX", "120") or 120))
+_POOL_BOOT_TARGET = max(16, int(os.environ.get("MOVIEBOX_BOOT_TARGET", "48") or 48))
+_POOL_SAMPLE = max(100, int(os.environ.get("MOVIEBOX_SAMPLE", "300") or 300))
+_POOL_CONC = max(4, int(os.environ.get("MOVIEBOX_CONC", "20") or 20))
+_POOL_VERIFY_GAP = 60
+_POOL_TRAIN_MS = 15000
+_POOL_FILE = os.environ.get(
+    "MOVIEBOX_POOL_FILE",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "moviebox_pool.json"))
+# Learned exit state: block (403/406) benched 5 min, dead/fail 90 s. The
+# checker wave re-admits an exit as soon as a real H5 call works again.
 _POOL_BAD = {}                      # url -> benched-until ts
-_POOL_STICKY = [None, 0.0]          # last good url, sticky-until ts
+_POOL_STICKY = [None, 0.0]          # last good url, sticky-until ts (45 s)
 _POOL_TLS = threading.local()       # per-thread current pool url + req t0
 _POOL_REBUILD_TS = [0.0]            # last dry-pool rebuild spawn
-# v1.7.0 trained environment: every exit carries a running record —
-# success/fail counts + EWMA latency (ms). Picks prefer reliable-and-fast
-# exits; the background trainer keeps records fresh even without traffic.
-_POOL_STATS = {}                     # url -> {"ok": n, "fail": n, "lat": ms}
-_H5_PROXY = [None]                   # last exit that answered the web BFF
-_H5_POOL = [[]]                      # exits verified on the H5 token handshake
+_POOL_STATS = {}                    # url -> {"ok": n, "fail": n, "lat": ms}
+_POOL_LASTOK = {}                   # url -> last proven-good ts
+_POOL_INFLIGHT = {}                 # url -> active request count
+_H5_PROXY = [None]                  # last exit that answered the web BFF
+_H5_POOL = [[]]                     # exits verified on the real H5 search call
+_H5_BENCH_JWT = [None, 0.0]         # token minted by the bench probe
+_H5_ROUTE = {}                      # route path -> (exit, sticky-until ts)
+_REFRESH_BUSY = [False]
+_TRAIN_BUSY = [False]
+_POOL_CHECK_INFO = {}
 
 def _pool_all():
     """Fallback pool: the auto-refreshed FREE pool is PRIMARY (user
@@ -133,74 +151,100 @@ def _pool_healthy():
     return [u for u in _pool_all() if _POOL_BAD.get(u, 0.0) <= now]
 
 def _pool_pick(spread=False):
-    """Pool URL as a requests proxies= dict, TRAINED: prefers the sticky
-    good exit, then the best-scored healthy exits (Laplace-smoothed
-    success rate blended with EWMA latency), avoids benched URLs, falls
-    back to anything when the whole pool is benched.
-
-    spread=True ignores the sticky exit: a parallel batch (for example all
-    language play calls at once) must not pile onto one free proxy."""
+    """Pool URL as a requests proxies= dict, TRAINED: eligible exits need a
+    live EWMA of 1500 ms or less; pick spreads load across the 4 fastest by
+    in-flight count. Falls back to any healthy exit, then the least-bad one."""
     now = time.time()
     with _FREE_POOL_LOCK:
         sticky = _POOL_STICKY[0] if _POOL_STICKY[1] > now else None
         bad = {u for u, t in _POOL_BAD.items() if t > now}
+        inflight = dict(_POOL_INFLIGHT)
     allp = _pool_all()
     healthy = [u for u in allp if u not in bad]
 
-    def _score(u):
+    def _lat(u):
         st = _POOL_STATS.get(u) or {}
-        ok, fail = st.get("ok", 0), st.get("fail", 0)
-        lat = st.get("lat") or 4000
-        quality = (ok + 1.0) / (ok + fail + 2.0)
-        return quality * (4000.0 / max(lat, 250))
+        return st.get("lat") if st.get("lat") is not None else 1200
 
+    eligible = [u for u in healthy if _lat(u) <= 1500]
     u = None
     if sticky and not spread and (sticky in healthy or (sticky in allp and not healthy)):
         u = sticky
+    elif eligible:
+        top = sorted(eligible, key=_lat)[:4]
+        top.sort(key=lambda x: inflight.get(x, 0))
+        u = top[0] if len(top) == 1 else random.choice(top[:2])
     elif healthy:
-        ranked = sorted(healthy, key=_score, reverse=True)
-        u = ranked[0] if len(ranked) == 1 else random.choice(ranked[:3])
+        u = min(healthy, key=lambda x: inflight.get(x, 0))
     elif allp:
-        u = random.choice(allp)     # everything benched: try anyway
+        # everything benched: try the least-recently benched exit
+        u = min(allp, key=lambda x: _POOL_BAD.get(x, 0.0))
     else:
         u = "http://127.0.0.1:9"
+    old = getattr(_POOL_TLS, "url", None)
+    if old and old != u:
+        with _FREE_POOL_LOCK:
+            _POOL_INFLIGHT[old] = max(0, _POOL_INFLIGHT.get(old, 0) - 1)
     _POOL_TLS.url = u
     _POOL_TLS.t_req = time.time()
+    with _FREE_POOL_LOCK:
+        _POOL_INFLIGHT[u] = _POOL_INFLIGHT.get(u, 0) + 1
     return {"http": u, "https": u}
 
+
+def _pool_mark_good(u, ms=None):
+    """Record a proven-good exit: EWMA latency, clear bench, refresh time."""
+    if not u:
+        return
+    now = time.time()
+    if ms is None:
+        ms = 1000
+    with _FREE_POOL_LOCK:
+        st = _POOL_STATS.setdefault(u, {"ok": 0, "fail": 0, "lat": None})
+        st["ok"] += 1
+        st["lat"] = int(ms) if st["lat"] is None else int(0.6 * st["lat"] + 0.4 * int(ms))
+        _POOL_BAD.pop(u, None)
+        _POOL_LASTOK[u] = now
+        _POOL_STICKY[0], _POOL_STICKY[1] = u, now + 45
+
+
+def _pool_mark_bad(u, kind="dead"):
+    """Record a failed exit: blocked (403/406) benched 5 min, dead 90 s."""
+    if not u:
+        return
+    now = time.time()
+    dur = 300 if kind == "block" else 90
+    with _FREE_POOL_LOCK:
+        st = _POOL_STATS.setdefault(u, {"ok": 0, "fail": 0, "lat": None})
+        st["fail"] += 1
+        _POOL_BAD[u] = max(_POOL_BAD.get(u, 0.0), now + dur)
+        if _H5_PROXY[0] == u:
+            _H5_PROXY[0] = None
+        if _POOL_STICKY[0] == u:
+            _POOL_STICKY[0] = None
+        for rk in [k for k, v in _H5_ROUTE.items() if v[0] == u]:
+            _H5_ROUTE.pop(rk, None)
+    # pool running dry -> rebuild it soon in the background (throttled)
+    if (_FREE_POOL_ON[0] and len(_pool_healthy()) < 3
+            and now - _POOL_REBUILD_TS[0] > 30):
+        _POOL_REBUILD_TS[0] = now
+        threading.Thread(target=_free_pool_refresh, daemon=True).start()
+
+
 def _pool_note(kind, ms=None):
-    """Learn from the outcome of this thread's last pool transport and
-    update its training record. kind: "good" | "dead" | "block"."""
+    """Learn from the outcome of this thread's last pool transport."""
     u = getattr(_POOL_TLS, "url", None)
     if not u:
         return
     if ms is None:
         ms = int((time.time() - getattr(_POOL_TLS, "t_req", time.time())) * 1000)
     _POOL_TLS.url = None
-    now = time.time()
-    st = _POOL_STATS.setdefault(u, {"ok": 0, "fail": 0, "lat": None})
-    if kind == "good":
-        st["ok"] += 1
-        st["lat"] = ms if st["lat"] is None else int(0.6 * st["lat"] + 0.4 * ms)
-        with _FREE_POOL_LOCK:
-            _POOL_BAD.pop(u, None)
-            _POOL_STICKY[0], _POOL_STICKY[1] = u, now + 120
-        return
-    st["fail"] += 1
-    # A dead exit is often just a slow one: bench it briefly, not for 10 min,
-    # or one bad probe empties the whole pool on a slow host.
-    dur = 240 if kind == "dead" else 1800   # blocked exits: 30 min
     with _FREE_POOL_LOCK:
-        if _H5_PROXY[0] == u:
-            _H5_PROXY[0] = None
-        _POOL_BAD[u] = max(_POOL_BAD.get(u, 0.0), now + dur)
-        if _POOL_STICKY[0] == u:
-            _POOL_STICKY[0] = None
-    # pool running dry -> rebuild it soon in the background (throttled)
-    if (_FREE_POOL_ON[0] and len(_pool_healthy()) < 3
-            and now - _POOL_REBUILD_TS[0] > 30):
-        _POOL_REBUILD_TS[0] = now
-        threading.Thread(target=_free_pool_refresh, daemon=True).start()
+        _POOL_INFLIGHT[u] = max(0, _POOL_INFLIGHT.get(u, 0) - 1)
+    if kind == "good":
+        _pool_mark_good(u, ms)
+    else:
+        _pool_mark_bad(u, "block" if kind == "block" else "dead")
 
 def _platform_probe(u, timeout=8):
     """Light signed tab-operating GET through candidate exit `u`.
@@ -248,122 +292,246 @@ def _fetch_proxy_list(url):
     return out
 
 
+def _pool_load():
+    """Seed the bench from the last saved verified list (fast cold boot)."""
+    try:
+        with open(_POOL_FILE, "r") as f:
+            arr = json.load(f)
+        out = []
+        for x in arr if isinstance(arr, list) else []:
+            px = str((x or {}).get("px") or x or "").strip()
+            if not px:
+                continue
+            u = px if px.startswith("http") else "http://" + px
+            if re.match(r"^http://[\w.\-]+:\d{2,5}$", u) and u not in out:
+                out.append(u)
+        if not out:
+            return
+        with _FREE_POOL_LOCK:
+            _FREE_POOL[0] = out[:_POOL_BENCH_MAX]
+            _H5_POOL[0] = out[:_POOL_BENCH_MAX]
+            for x in arr:
+                px = str((x or {}).get("px") or "").strip()
+                u = px if px.startswith("http") else ("http://" + px if px else "")
+                if u:
+                    st = _POOL_STATS.setdefault(u, {"ok": 0, "fail": 0, "lat": None})
+                    st["lat"] = int((x or {}).get("ms") or 1500)
+            if out:
+                _H5_PROXY[0] = out[0]
+    except Exception:
+        pass
+
+
+def _pool_save():
+    """Write the verified bench so the next boot starts warm."""
+    try:
+        now = time.time()
+        rows = []
+        with _FREE_POOL_LOCK:
+            src = list(_H5_POOL[0]) or list(_FREE_POOL[0])
+            for u in src:
+                if _POOL_BAD.get(u, 0.0) > now:
+                    continue
+                if not u.startswith("http://"):
+                    continue
+                if not re.match(r"^http://[\w.\-]+:\d{2,5}$", u):
+                    continue
+                st = _POOL_STATS.get(u) or {}
+                rows.append({"px": u[len("http://"):],
+                             "ms": int(st.get("lat") or 1500)})
+        if len(rows) < 6:
+            return
+        rows.sort(key=lambda x: x["ms"])
+        rows = rows[:_POOL_BENCH_MAX]
+        tmp = _POOL_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(rows, f)
+        os.replace(tmp, _POOL_FILE)
+    except Exception:
+        pass
+
+
 def _free_pool_refresh():
-    """Fetch public proxy lists, sample http:// entries, platform-probe them,
-    cache the 25 FASTEST platform-good exits and seed their training
-    records with the measured probe latency."""
+    """Fetch 9 public proxy lists, sample up to 300 http:// exits and probe
+    them against the REAL H5 flow (token mint + search items). Publishes the
+    verified bench live as exits pass and saves it for the next boot."""
     now = time.time()
-    gap = 240 if _FREE_POOL[0] else 60
-    if (not _FREE_POOL_SRCS) or (now - _FREE_POOL_TS[0] < gap):
+    with _FREE_POOL_LOCK:
+        prev = list(_H5_POOL[0])
+        bad = {u for u, t in _POOL_BAD.items() if t > now}
+    good_now = len([u for u in prev if u not in bad])
+    gap = 60 if good_now < 8 else 240
+    if (not _FREE_POOL_SRCS) or (now - _FREE_POOL_TS[0] < gap) or _REFRESH_BUSY[0]:
         return
+    _REFRESH_BUSY[0] = True
     _FREE_POOL_TS[0] = now
     t0 = time.time()
     try:
         with ThreadPoolExecutor(max_workers=len(_FREE_POOL_SRCS)) as ex:
             chunks = list(ex.map(_fetch_proxy_list, _FREE_POOL_SRCS))
-        cand = list(dict.fromkeys(u for chunk in chunks for u in chunk))
-        fetched = len(cand)
-        cand = random.sample(cand, min(240, len(cand))) if cand else []
+        fresh = [u for chunk in chunks for u in chunk]
+        seen = set()
+        cand = []
+        # Seed: saved/previous exits first (fast re-verify), then fresh sample.
+        seed = [u for u in prev if u not in bad][:_POOL_BENCH_MAX]
+        for u in seed:
+            if u and u not in seen:
+                seen.add(u); cand.append(u)
+        fresh_u = list(dict.fromkeys(u for u in fresh if u not in seen))
+        fetched = len(fresh_u)
+        random.shuffle(fresh_u)
+        need = max(0, _POOL_SAMPLE - len(cand))
+        for u in fresh_u[:need]:
+            seen.add(u); cand.append(u)
+        probed = len(cand)
+        good = []
+        deadline = time.time() + 35.0
+        ex = ThreadPoolExecutor(max_workers=_POOL_CONC)
+        it = iter(cand)
+        futs = {}
 
-        def _probe_batch(batch):
-            got = []
-            with ThreadPoolExecutor(max_workers=25) as ex:
-                for u, res in zip(batch, ex.map(lambda x: _platform_probe(x, 8), batch)):
-                    kind, ms = res
-                    if kind == "good":
-                        got.append((u, ms))
-            return got
+        def _fill():
+            while len(futs) < _POOL_CONC * 2 and len(good) < _POOL_BOOT_TARGET:
+                try:
+                    u = next(it)
+                except StopIteration:
+                    break
+                futs[ex.submit(_h5_probe, u, 3)] = u
 
-        # v1.7.1 wave probing: publish the first wave's exits immediately
-        # (a usable pool in ~half the time), then refine with wave 2.
-        alive = _probe_batch(cand[:80])
-        best = sorted(alive, key=lambda x: x[1])[:25]
+        _fill()
+        try:
+            while futs and len(good) < _POOL_BOOT_TARGET and time.time() < deadline:
+                left = deadline - time.time()
+                if left <= 0:
+                    break
+                done, _ = wait(futs, timeout=min(left, 0.5),
+                               return_when=FIRST_COMPLETED)
+                for f in done:
+                    futs.pop(f, None)
+                    try:
+                        res = f.result()
+                    except Exception:
+                        res = None
+                    if res:
+                        u2, _tok, ms = res
+                        _pool_mark_good(u2, ms)
+                        good.append((u2, ms))
+                _fill()
+                if len(good) >= 8 and int((time.time() - t0) * 1000) % 5000 < 500:
+                    # progressive publish: usable pool before the pass ends
+                    g = sorted(good, key=lambda x: x[1])
+                    with _FREE_POOL_LOCK:
+                        newp = [u for u, _ in g]
+                        for u in prev:
+                            if u not in newp and u not in bad:
+                                newp.append(u)
+                        _FREE_POOL[0] = newp[:_POOL_BENCH_MAX]
+                        _H5_POOL[0] = newp[:_POOL_BENCH_MAX]
+                        if _H5_POOL[0] and not _H5_PROXY[0]:
+                            _H5_PROXY[0] = _H5_POOL[0][0]
+        finally:
+            for f in futs:
+                f.cancel()
+            ex.shutdown(wait=False)
+        good.sort(key=lambda x: x[1])
+        gurls = [u for u, _ in good]
         with _FREE_POOL_LOCK:
-            _FREE_POOL[0] = [u for u, _ in best]
-        if len(cand) > 80:
-            alive += _probe_batch(cand[80:])
-        alive.sort(key=lambda x: x[1])          # fastest first
+            newp = list(gurls)
+            for u in prev:
+                if u not in newp and u not in bad:
+                    newp.append(u)
+            newp = newp[:_POOL_BENCH_MAX]
+            _FREE_POOL[0] = newp
+            _H5_POOL[0] = newp
+            if newp:
+                health = [u for u in newp if u not in bad]
+                if health:
+                    _H5_PROXY[0] = health[0]
+        info = {"t": time.strftime("%H:%M:%S"),
+                "sources": len(_FREE_POOL_SRCS),
+                "fetched": fetched, "probed": probed,
+                "target": _POOL_BOOT_TARGET, "verified": len(good)}
         with _FREE_POOL_LOCK:
-            _FREE_POOL[0] = [u for u, _ in alive[:25]]
-            for u, ms in alive[:25]:
-                st = _POOL_STATS.setdefault(u, {"ok": 0, "fail": 0, "lat": None})
-                st["ok"] += 1
-                st["lat"] = ms if st["lat"] is None else int(0.6 * st["lat"] + 0.4 * ms)
-                _POOL_BAD.pop(u, None)
-        # Verify which exits can mint the H5 web-BFF token; mobile-good exits
-        # are not always accepted by the web BFF.
-        h5 = []
-        if cand:
-            ex = ThreadPoolExecutor(max_workers=min(40, len(cand)))
-            futs = {ex.submit(_h5_probe, u, 4): u for u in cand}
-            deadline = time.time() + 20
-            try:
-                while futs:
-                    left = deadline - time.time()
-                    if left <= 0:
-                        break
-                    done, _ = wait(futs, timeout=left,
-                                   return_when=FIRST_COMPLETED)
-                    if not done:
-                        break
-                    for f in done:
-                        futs.pop(f, None)
-                        try:
-                            res = f.result()
-                        except Exception:
-                            continue
-                        if res:
-                            h5.append(res)
-            finally:
-                for f in futs:
-                    f.cancel()
-                ex.shutdown(wait=False)
-        h5.sort(key=lambda x: x[2])
-        with _FREE_POOL_LOCK:
-            _H5_POOL[0] = [u for u, _, _ in h5[:12]]
-            if _H5_POOL[0]:
-                _H5_PROXY[0] = _H5_POOL[0][0]
+            info["alive"] = len(_FREE_POOL[0])
+            info["h5"] = len(_H5_POOL[0])
+            info["healthy"] = len([u for u in _H5_POOL[0]
+                                   if _POOL_BAD.get(u, 0.0) <= time.time()])
+        info["ms"] = int((time.time() - t0) * 1000)
         _FREE_POOL_INFO.clear()
-        _FREE_POOL_INFO.update({"t": time.strftime("%H:%M:%S"),
-                                "sources": len(_FREE_POOL_SRCS),
-                                "fetched": fetched, "probed": len(cand),
-                                "alive": len(alive[:25]), "h5": len(_H5_POOL[0]),
-                                "ms": int((time.time() - t0) * 1000)})
+        _FREE_POOL_INFO.update(info)
+        _pool_save()
     except Exception as e:
         _FREE_POOL_INFO.clear()
         _FREE_POOL_INFO.update({"t": time.strftime("%H:%M:%S"),
                                 "sources": len(_FREE_POOL_SRCS),
                                 "error": str(e)[:80]})
+    finally:
+        _REFRESH_BUSY[0] = False
 
 def _pool_train_once():
-    """One training pass: platform-probe every current pool member in
-    parallel, update stats, bench the dead/blocked. Keeps records fresh
-    and the pick order improving even with zero user traffic."""
-    members = _pool_all()
-    if not members:
+    """Checker wave: re-verify the least-recently-proven exits against the
+    real H5 search flow, re-admit good ones and bench failed ones. Drops
+    exits that stay stale for over 10 min while the bench has room."""
+    if _TRAIN_BUSY[0]:
         return
-    with ThreadPoolExecutor(max_workers=20) as ex:
-        for u, res in zip(members, ex.map(_platform_probe, members)):
-            kind, ms = res
-            if not kind:
-                continue
-            _POOL_TLS.url = u
-            _POOL_TLS.t_req = time.time()
-            try:
-                _pool_note(kind, ms)
-            except Exception:
-                pass
-            _POOL_TLS.url = None
+    _TRAIN_BUSY[0] = True
+    try:
+        now = time.time()
+        with _FREE_POOL_LOCK:
+            bad = {u for u, t in _POOL_BAD.items() if t > now}
+            members = [u for u in _H5_POOL[0] if u not in bad]
+        if not members:
+            return
+        slice_n = max(12, min(32, (len(members) + 3) // 4))
+        wave = sorted([u for u in members
+                       if now - _POOL_LASTOK.get(u, 0.0) >= _POOL_VERIFY_GAP],
+                      key=lambda u: _POOL_LASTOK.get(u, 0.0))[:slice_n]
+        if not wave:
+            return
+        ex = ThreadPoolExecutor(max_workers=min(_POOL_CONC, len(wave)))
+        futs = {ex.submit(_h5_probe, u, 3): u for u in wave}
+        cok = cbad = 0
+        try:
+            for f in futs:
+                try:
+                    res = f.result(timeout=8)
+                except Exception:
+                    res = None
+                u = futs[f]
+                if res:
+                    _pool_mark_good(res[0], res[2])
+                    cok += 1
+                else:
+                    _pool_mark_bad(u, "dead")
+                    cbad += 1
+        finally:
+            ex.shutdown(wait=False)
+        # Prune stale members only while the bench stays large enough.
+        t2 = time.time()
+        with _FREE_POOL_LOCK:
+            if len(_FREE_POOL[0]) > 12:
+                keep = [u for u in _FREE_POOL[0]
+                        if u in _POOL_BAD and _POOL_BAD.get(u, 0.0) > t2
+                        or t2 - _POOL_LASTOK.get(u, 0.0) <= 600]
+                if keep:
+                    _FREE_POOL[0] = keep[:_POOL_BENCH_MAX]
+            _H5_POOL[0] = [u for u in _H5_POOL[0] if u in _FREE_POOL[0]]
+            info = {"t": time.strftime("%H:%M:%S"), "wave": len(wave),
+                    "ok": cok, "bad": cbad, "bench": len(_H5_POOL[0])}
+        _POOL_CHECK_INFO.clear()
+        _POOL_CHECK_INFO.update(info)
+    finally:
+        _TRAIN_BUSY[0] = False
 
 def _pool_train_loop():
-    """Trainer daemon: one pass every 90s."""
+    """Checker daemon: one small verification wave every 15 s."""
     while True:
         try:
-            if _FREE_POOL_ON[0] and _FREE_POOL_SRCS:
+            if _FREE_POOL_ON[0] and _pool_all() and not _REFRESH_BUSY[0]:
                 _pool_train_once()
         except Exception:
             pass
-        time.sleep(90)
+        time.sleep(_POOL_TRAIN_MS / 1000.0)
 
 def _free_pool_loop():
     while True:
@@ -371,7 +539,7 @@ def _free_pool_loop():
             _free_pool_refresh()
         except Exception:
             pass
-        time.sleep(30)
+        time.sleep(15)
 # Scrape.do egress fallback (v1.6.5): platform calls go DIRECT first; on the
 # IP-flag signature (HTTP 403/406) the endpoint family is re-routed through
 # Scrape.do's rotating residential exits for 30 minutes, after which direct
@@ -2692,7 +2860,7 @@ _H5_SEARCH = {}                  # keyword -> items (10 min)
 _H5_DETAIL = {}                  # detailPath -> subject (30 min)
 _H5_PLAY = {}                    # (sid, dp, se, ep) -> [row] (10 min)
 _H5_SUBS = {}                    # (sid, se, ep) -> [lang] (1h)
-_H5_CARD_TTL = 1800              # signed CDN links die after a few hours
+_H5_CARD_TTL = 900               # signed CDN links die after a few hours
 _H5_LAST = {}                    # last web-API failure (shown by /debug/stream)
 
 
@@ -2704,71 +2872,129 @@ def _h5_headers(referer=None):
             "Origin": H5_SITE, "Referer": referer or (H5_SITE + "/")}
 
 
-def _h5_probe(u=None, timeout=4):
-    """Mint an H5 token through exit `u` (None = direct).
-    Returns (u, token, ms) on success, else None."""
+def _jwt_exp(tok):
+    try:
+        seg = str(tok or "").split(".")[1]
+        seg += "=" * ((4 - len(seg) % 4) % 4)
+        return float(json.loads(base64.urlsafe_b64decode(seg).decode()).get("exp") or 0)
+    except Exception:
+        return 0.0
+
+
+def _h5_note_token(tok):
+    """Cache a bench-minted JWT without taking the token lock (probe threads
+    call this while _h5_token holds the lock)."""
+    if not tok:
+        return
+    now = time.time()
+    if not _H5_BENCH_JWT[0] or _H5_BENCH_JWT[1] < now - 60:
+        _H5_BENCH_JWT[0], _H5_BENCH_JWT[1] = tok, now
+    if not _H5_TOKEN[0]:
+        _H5_TOKEN[0], _H5_TOKEN[1] = tok, now
+
+
+def _h5_probe(u=None, timeout=3):
+    """Verify exit `u` (None = direct) on the REAL H5 flow like the site:
+    1) search-suggest mints the x-user JWT (3 s timeout)
+    2) subject/search proves the search path returns items (4 s timeout)
+    Returns (u, token, rtt_ms) on success, else None."""
     t0 = time.time()
     ts = int(t0)
     ctoken = "%d,%s" % (ts, hashlib.md5(str(ts)[::-1].encode()).hexdigest())
+    kw = {"proxies": {"http": u, "https": u}} if u else {}
     h = _h5_headers()
     h["X-Client-Token"] = ctoken
     h["Authorization"] = ""
-    body = json.dumps({"keyword": "a", "perPage": 10})
-    kw = {"proxies": {"http": u, "https": u}} if u else {}
     try:
         r = requests.post(H5_API + "/wefeed-h5api-bff/subject/search-suggest",
-                          headers=h, data=body, timeout=timeout, **kw)
-        if r.status_code < 400:
-            xu = r.headers.get("x-user") or ""
-            if xu:
-                tok = json.loads(xu).get("token") or ""
-                if tok:
-                    return (u, tok, int((time.time() - t0) * 1000))
+                          headers=h, data=json.dumps({"keyword": "a", "perPage": 1}),
+                          timeout=timeout, **kw)
+        if r.status_code >= 400:
+            return None
+        xu = r.headers.get("x-user") or ""
+        if not xu:
+            return None
+        try:
+            tok = json.loads(xu).get("token") or ""
+        except Exception:
+            tok = ""
+        if not tok:
+            return None
+        rtt = int((time.time() - t0) * 1000)
+        h2 = _h5_headers()
+        h2["Authorization"] = "Bearer " + tok
+        r2 = requests.post(
+            H5_API + "/wefeed-h5api-bff/subject/search",
+            headers=h2,
+            data=json.dumps({"keyword": "conan", "page": 1,
+                             "perPage": 0, "subjectType": 0}),
+            timeout=timeout + 1.5, **kw)
+        if r2.status_code >= 400:
+            return None
+        d = r2.json()
+        if int(d.get("code") or 0) != 0:
+            return None
+        if not (((d.get("data") or {}).get("items")) or []):
+            return None
+        _h5_note_token(tok)
+        return (u, tok, rtt)
     except Exception:
-        pass
-    return None
+        return None
 
 
 def _h5_token(force=False):
     """Anonymous JWT for the web BFF (same handshake the site's page uses).
 
-    A blocked server IP answers 406 here; token minting then tests the free
-    pool exits in parallel and remembers the first exit that answers, so
-    later H5 calls ride that one exit instead of re-rolling dead proxies.
+    Reuses a fresh bench-minted JWT when available; otherwise probes direct
+    and then all known exits in parallel, with a 10 s failure cooldown.
     """
     with _H5_LCK:
         now = time.time()
-        if not force and _H5_TOKEN[0] and now - _H5_TOKEN[1] < 6 * 3600:
-            return _H5_TOKEN[0]
-        if not force and now - _H5_TOKEN_FAIL[0] < 10:
-            return _H5_TOKEN[0]
+        if not force:
+            for cand, t in ((_H5_BENCH_JWT[0], _H5_BENCH_JWT[1]),
+                            (_H5_TOKEN[0], _H5_TOKEN[1])):
+                if not cand or now - t > 6 * 3600:
+                    continue
+                exp = _jwt_exp(cand)
+                if exp and exp <= now + 120:
+                    continue
+                return cand
+            if now - _H5_TOKEN_FAIL[0] < 10:
+                return _H5_BENCH_JWT[0] or _H5_TOKEN[0]
 
-        # Direct (or MOVIEBOX_PROXY) first: cheap when the IP is not blocked.
+        # Direct (or MOVIEBOX_PROXY) first: cheap when IP is not blocked.
         plat_url = (_PLAT_PROXIES or {}).get("http")
-        res = _h5_probe(plat_url, 4)
+        res = _h5_probe(plat_url, 3)
         if res:
             tok = res[1]
-            _H5_PROXY[0] = None
+            _H5_PROXY[0] = plat_url or None
             _H5_TOKEN[0], _H5_TOKEN[1] = tok, now
+            _H5_BENCH_JWT[0], _H5_BENCH_JWT[1] = tok, now
             _H5_TOKEN_FAIL[0] = 0.0
             return tok
 
         # Parallel exit discovery: test every known pool proxy at once.
         bad = {u for u, t in _POOL_BAD.items() if t > now}
         urls = []
+        ent = _H5_ROUTE.get("__token__")
+        if ent and ent[1] > now:
+            urls.append(ent[0])
+        hp = _H5_PROXY[0]
+        if hp:
+            urls.append(hp)
         for src in (_H5_POOL[0], _pool_all()):
             for u in src:
-                if u and u not in urls and u not in bad:
+                if u:
                     urls.append(u)
-        hp = _H5_PROXY[0]
-        if hp and hp in urls:
-            urls.remove(hp)
-            urls.insert(0, hp)
-        if plat_url and plat_url not in urls and plat_url not in bad:
-            urls.insert(0, plat_url)
-        if urls:
-            ex = ThreadPoolExecutor(max_workers=min(32, len(urls)))
-            futs = {ex.submit(_h5_probe, u, 4): u for u in urls}
+        if plat_url:
+            urls.append(plat_url)
+        clean = []
+        for u in urls:
+            if u and u not in clean and u not in bad:
+                clean.append(u)
+        if clean:
+            ex = ThreadPoolExecutor(max_workers=min(32, len(clean)))
+            futs = {ex.submit(_h5_probe, u, 3): u for u in clean}
             deadline = time.time() + 6.0
             try:
                 while futs:
@@ -2789,14 +3015,17 @@ def _h5_token(force=False):
                             u, tok, ms = res
                             _H5_PROXY[0] = u
                             _H5_TOKEN[0], _H5_TOKEN[1] = tok, now
+                            _H5_BENCH_JWT[0], _H5_BENCH_JWT[1] = tok, now
                             _H5_TOKEN_FAIL[0] = 0.0
+                            _POOL_LASTOK[u] = now
+                            _POOL_STATS.setdefault(u, {"ok": 0, "fail": 0, "lat": ms})
                             return tok
             finally:
                 for f in futs:
                     f.cancel()
                 ex.shutdown(wait=False)
         _H5_TOKEN_FAIL[0] = time.time()
-        return _H5_TOKEN[0]
+        return _H5_BENCH_JWT[0] or _H5_TOKEN[0]
 
 
 def _h5_pick_mode():
@@ -2840,31 +3069,192 @@ def _h5_plan(mode):
     if mode == "sd":
         return ["sd", "direct"]
     if mode == "pool":
-        return (["pool", "pool"] + (["sd"] if _SCRAPEDO_TOKEN else [])
-                + ["direct"])
+        return ["pool"] + (["sd"] if _SCRAPEDO_TOKEN else []) + ["direct"]
     return ["direct"]
+
+
+def _h5_pool_exits(route, n, exclude=None):
+    """Pick up to n distinct healthy exits: route sticky, H5 proxy, fastest
+    verified H5 exits, then remaining pool exits. Returns least-bad fallback
+    when everything is benched."""
+    now = time.time()
+    exclude = exclude or set()
+    with _FREE_POOL_LOCK:
+        bad = {u for u, t in _POOL_BAD.items() if t > now}
+        h5 = list(_H5_POOL[0])
+        allp = list(_pool_all())
+    out = []
+
+    def add(u):
+        if u and u not in exclude and u not in bad and u not in out:
+            out.append(u)
+
+    ent = _H5_ROUTE.get(route)
+    if ent and ent[1] > now:
+        add(ent[0])
+    add(_H5_PROXY[0])
+
+    def lat(u):
+        st = _POOL_STATS.get(u) or {}
+        return st.get("lat") if st.get("lat") is not None else 99999
+
+    for u in sorted(h5, key=lat):
+        add(u)
+    if len(out) < n:
+        for u in sorted([x for x in allp if x not in h5], key=lat):
+            add(u)
+    if len(out) < n:
+        rest = [u for u in allp if u not in exclude and u not in out]
+        rest.sort(key=lambda u: _POOL_BAD.get(u, 0.0))
+        for u in rest:
+            out.append(u)
+            if len(out) >= n:
+                break
+    return out[:n]
+
+
+def _h5_pool_burst(method, path, body, referer, tok, timeout):
+    """Hedged pool call: up to 3 different exits, staggered 650 ms apart.
+    The first exit that answers with code 0 and JSON wins; sibling exits are
+    cancelled/ignored. Returns (kind, r, data):
+      ("ok", resp, data) | ("unauth", resp, None) | ("fail", resp, None)
+      | (None, None, None) when no exit is available."""
+    route = path.split("?")[0]
+    exits = _h5_pool_exits(route, 3)
+    if not exits:
+        return None, None, None
+    stop = threading.Event()
+    lock = threading.Lock()
+    state = {"last": None, "unauth": None}
+    tmo = max(1.5, min(float(timeout), 4.0))
+
+    def attempt(u, delay):
+        if delay and stop.wait(delay):
+            return None
+        if stop.is_set():
+            return None
+        h = _h5_headers(referer)
+        if tok:
+            h["Authorization"] = "Bearer " + tok
+        data = json.dumps(body) if body is not None else None
+        t0 = time.time()
+        try:
+            r = requests.request(method, H5_API + path, headers=h, data=data,
+                                 timeout=tmo,
+                                 proxies={"http": u, "https": u})
+        except requests.RequestException:
+            _pool_mark_bad(u, "dead")
+            return ("fail", None, None)
+        code = r.status_code
+        if code == 401:
+            with lock:
+                state["unauth"] = r
+            return ("unauth", r, None)
+        if code in (403, 406):
+            _pool_mark_bad(u, "block")
+            with lock:
+                state["last"] = r
+            return ("fail", r, None)
+        if code >= 400:
+            _pool_mark_bad(u, "dead")
+            with lock:
+                state["last"] = r
+            return ("fail", r, None)
+        try:
+            d = r.json()
+        except Exception:
+            _pool_mark_bad(u, "dead")
+            with lock:
+                state["last"] = r
+            return ("fail", r, None)
+        if int(d.get("code") or 0) != 0:
+            _pool_mark_bad(u, "dead")
+            with lock:
+                state["last"] = r
+            return ("fail", r, None)
+        if stop.is_set():
+            return None
+        stop.set()
+        ms = int((time.time() - t0) * 1000)
+        _pool_mark_good(u, ms)
+        _H5_PROXY[0] = u
+        _H5_ROUTE[route] = (u, time.time() + 45)
+        return ("ok", r, d)
+
+    ex = ThreadPoolExecutor(max_workers=len(exits))
+    futs = [ex.submit(attempt, u, i * 0.65) for i, u in enumerate(exits)]
+    deadline = time.time() + tmo + 0.65 * (len(exits) - 1) + 0.6
+    win = None
+    pending = set(futs)
+    try:
+        while pending and time.time() < deadline:
+            done, pending = wait(pending, timeout=max(0.05, deadline - time.time()),
+                                 return_when=FIRST_COMPLETED)
+            for f in done:
+                try:
+                    res = f.result()
+                except Exception:
+                    res = None
+                if res and res[0] == "ok":
+                    win = res
+                    break
+            if win:
+                break
+    finally:
+        stop.set()
+        for f in pending:
+            f.cancel()
+        ex.shutdown(wait=False)
+    if win:
+        return win
+    with lock:
+        if state["unauth"] is not None:
+            return ("unauth", state["unauth"], None)
+        if state["last"] is not None:
+            return ("fail", state["last"], None)
+    return ("fail", None, None)
 
 
 def _h5_call(path, body=None, referer=None, timeout=8):
     """One web-BFF call -> the 'data' object, or None when it did not answer.
 
-    The site's play endpoint rejects datacenter IPs (403/406). Calls go
-    direct first; on that signature the endpoint family switches to the
-    proxy pool / Scrape.do for 30 minutes, so a deployed server still gets
-    fast direct-CDN cards instead of the slow video proxy.
+    Direct first; on the 403/406 datacenter-IP signature the endpoint family
+    switches to the proxy pool for 30 minutes. Pool calls are hedged across
+    up to 3 different exits so one dead/free proxy cannot stall the request.
     """
     t0 = time.time()
     limit = min(10.0, timeout + 2.0)
     fb_used = _sd_forced(path)
     fb = _h5_pick_mode() if fb_used else None
     plan = _h5_plan(fb) if fb else ["direct"]
-    i, refreshed = 0, False
+    i, refreshed, pool_tries = 0, False, 0
     bad = (403, 406, 429, 500, 502, 503, 504)
     while i < len(plan) and time.time() - t0 <= limit:
         step = plan[i]
         i += 1
         tok = _h5_token(force=refreshed)
         refreshed = False
+        if step == "pool":
+            if pool_tries >= 2:
+                continue
+            pool_tries += 1
+            remain = max(1.2, min(float(timeout), limit - (time.time() - t0)))
+            kind, r, d = _h5_pool_burst(
+                "POST" if body is not None else "GET", path, body, referer,
+                tok, remain)
+            if kind == "ok" and d is not None:
+                return d.get("data") or {}
+            if kind == "unauth" and not refreshed:
+                refreshed = True
+                pool_tries -= 1
+                i -= 1
+                continue
+            if r is not None and getattr(r, "status_code", 0) >= 400:
+                _H5_LAST.clear()
+                _H5_LAST.update({"t": time.strftime("%H:%M:%S"),
+                                 "s": r.status_code, "p": path[:70],
+                                 "b": (getattr(r, "text", "") or "")[:50]})
+            continue
         h = _h5_headers(referer)
         if tok:
             h["Authorization"] = "Bearer " + tok
@@ -2872,9 +3262,6 @@ def _h5_call(path, body=None, referer=None, timeout=8):
             r = _h5_http("POST" if body is not None else "GET", path, h,
                          body, timeout, step)
         except requests.RequestException:
-            if step == "pool":
-                _pool_note("dead")
-                continue
             if step == "direct" and not fb_used:
                 fb = _h5_pick_mode()
                 if fb:
@@ -2884,15 +3271,6 @@ def _h5_call(path, body=None, referer=None, timeout=8):
                     continue
             return None
         code = r.status_code
-        if step == "pool":
-            if code in bad:
-                _pool_note("block" if code in (403, 406) else "dead")
-                continue
-            if code < 400:
-                used = getattr(_POOL_TLS, "url", None)
-                _pool_note("good")
-                if used:
-                    _H5_PROXY[0] = used
         if step == "sd" and code >= 400:
             continue
         if code in (401, 403) and not refreshed:
@@ -2941,12 +3319,16 @@ def _h5_search(keyword, subject_type=0):
     hit, val = _cache_get(_H5_SEARCH, key)
     if hit:
         return val
-    d = _h5_call("/wefeed-h5api-bff/subject/search",
-                 body={"keyword": keyword, "page": 1, "perPage": 0,
-                       "subjectType": int(subject_type or 0)}, timeout=8)
+    qbody = {"keyword": keyword, "page": 1, "perPage": 0,
+             "subjectType": int(subject_type or 0)}
+    d = _h5_call("/wefeed-h5api-bff/subject/search", body=qbody, timeout=8)
     if d is None:
         return None
     items = d.get("items") or []
+    if not items:                  # empty can be a geo/junk exit: retry once
+        d2 = _h5_call("/wefeed-h5api-bff/subject/search", body=qbody, timeout=8)
+        if d2:
+            items = d2.get("items") or []
     _cache_put(_H5_SEARCH, key, items, 600)
     return items
 
@@ -4036,6 +4418,11 @@ class Handler(BaseHTTPRequestHandler):
                 "free_pool_healthy": len(_pool_healthy()),
                 "free_pool_enabled": _FREE_POOL_ON[0],
                 "free_pool_last": dict(_FREE_POOL_INFO),
+                "h5_pool": sum(1 for u in _H5_POOL[0]
+                               if _POOL_BAD.get(u, 0.0) <= time.time()),
+                "h5_proxy": bool(_H5_PROXY[0] and
+                                 _POOL_BAD.get(_H5_PROXY[0], 0.0) <= time.time()),
+                "pool_check": dict(_POOL_CHECK_INFO),
                 "last_platform_error": dict(_PLAT_LAST),
                 "scrape_do": bool(_SCRAPEDO_TOKEN),
                 "scrape_do_credits": _SD_CREDITS[0],
@@ -4287,6 +4674,7 @@ def main():
     # no working egress, so every title shows zero cards. Localhost works
     # because a home IP is not flagged.
     _FREE_POOL_ON[0] = True
+    _pool_load()
     threading.Thread(target=_keepalive_loop, daemon=True).start()
     threading.Thread(target=_free_pool_loop, daemon=True).start()
     threading.Thread(target=_pool_train_loop, daemon=True).start()

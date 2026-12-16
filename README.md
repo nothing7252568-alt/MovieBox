@@ -132,10 +132,10 @@ send the app User-Agent will play them.
    `MOVIEBOX_PUBLIC_URL = https://<your-service>.onrender.com`.
 3. Install in Stremio: `https://<your-service>.onrender.com/manifest.json`
 
-For Baby BeamUp, set `MOVIEBOX_PUBLIC_URL` to the public HTTPS hostname without
-the internal port, for example `https://<your-addon>.a.baby-beamup.club`.
-Then install `https://<your-addon>.a.baby-beamup.club/manifest.json`. This keeps
-BeamUp's internal container port (normally `7000`) out of generated addon URLs.
+When the host uses a reverse proxy with an internal container port, set
+`MOVIEBOX_PUBLIC_URL` to the public HTTPS hostname without the internal port.
+Then install the addon from `https://<your-host>/manifest.json`. No public URL
+is hardcoded in the code.
 
 ## Tests
 
