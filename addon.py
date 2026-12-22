@@ -3386,14 +3386,21 @@ def _h5_streams(sid, detail_path, se, ep):
             return val
     q = "subjectId=%s&se=%d&ep=%d&detailPath=%s" % (sid, se or 0, ep or 0, quote(detail_path))
     referer = "%s/play/%s" % (H5_SITE, detail_path)
-    d = _h5_call("/wefeed-h5api-bff/subject/play?" + q, referer=referer, timeout=8)
-    raw = (d or {}).get("streams") or []
+    # The site's subject/play endpoint can stall for its full retry window on
+    # a cold request, even when the download endpoint already has playable
+    # files. Try download first: when signed MP4 rows are available there, this
+    # avoids waiting through the play endpoint's retry window on first open.
+    # Retain subject/play as a fallback for titles that expose streams only
+    # there.
+    d = _h5_call("/wefeed-h5api-bff/subject/download?" + q,
+                 referer=referer, timeout=8)
+    raw = (d or {}).get("downloads") or []
     if not raw:
-        d2 = _h5_call("/wefeed-h5api-bff/subject/download?" + q,
+        d2 = _h5_call("/wefeed-h5api-bff/subject/play?" + q,
                       referer=referer, timeout=8)
         if d is None and d2 is None:
             return None                 # transient: caller must retry later
-        raw = (d2 or {}).get("downloads") or []
+        raw = (d2 or {}).get("streams") or []
     rows = [_h5_row(x) for x in raw]
     rows = [r for r in rows if r["url"]]
     rows.sort(key=lambda r: -quality_height(extract_quality(r.get("resolutions"))))

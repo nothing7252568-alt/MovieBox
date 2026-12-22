@@ -24,8 +24,9 @@ The manifest exposes one resource only: `stream`. There are no catalogs and no
 2. The addon matches the title and asks the site's own web API
    (`h5-api.aoneroom.com/wefeed-h5api-bff`, the backend behind
    movieboxonline.net): `subject/search`, then `detail` (the dub list), then
-   `subject/play` with the season and episode. That endpoint returns real MP4
-   files for **every season** and **every dub** in H.264.
+   `subject/download` with the season and episode (falling back to
+   `subject/play` if needed). This prioritizes the responsive endpoint for
+   first-open playback while retaining the alternate source path.
 3. Each file's **CDN URL** becomes the stream URL unchanged. The CDN only
    wants a `movieboxonline.net` Referer, so the card carries
    `behaviorHints.proxyHeaders.request` with that Referer (and the source's

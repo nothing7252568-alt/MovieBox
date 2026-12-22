@@ -384,6 +384,44 @@ class H5MappingTests(unittest.TestCase):
             "id": "r%s" % quality,
         }
 
+    def test_download_endpoint_is_used_before_slow_play_endpoint(self):
+        addon._H5_PLAY.clear()
+        calls = []
+        download = self._row(720)
+
+        def fake(path, **kwargs):
+            calls.append(path)
+            if "/subject/download?" in path:
+                return {"downloads": [download]}
+            if "/subject/play?" in path:
+                return {"streams": [self._row(1080)]}
+            return None
+
+        with patch.object(addon, "_h5_call", side_effect=fake):
+            rows = addon._h5_streams("claymore", "claymore-se4QsjqqhC3", 1, 1)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["url"], download["url"])
+        self.assertEqual(len(calls), 1)
+        self.assertIn("/subject/download?", calls[0])
+
+    def test_play_endpoint_remains_fallback_when_download_is_empty(self):
+        addon._H5_PLAY.clear()
+        calls = []
+
+        def fake(path, **kwargs):
+            calls.append(path)
+            if "/subject/download?" in path:
+                return {"downloads": []}
+            if "/subject/play?" in path:
+                return {"streams": [self._row(1080)]}
+            return None
+
+        with patch.object(addon, "_h5_call", side_effect=fake):
+            rows = addon._h5_streams("fallback", "fallback", 1, 1)
+        self.assertEqual(len(rows), 1)
+        self.assertIn("/subject/download?", calls[0])
+        self.assertIn("/subject/play?", calls[1])
+
     def _build(self, title, base_items, language_items, details, season=1):
         def fake_search(keyword, subject_type=0):
             if keyword == title:
