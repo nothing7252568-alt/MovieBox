@@ -53,7 +53,7 @@ import requests
 VERSION = "1.8.0"
 BRAND = "MovieBox"
 PORT = int(os.environ.get("PORT", "7000"))
-PUBLIC_URL = os.environ.get("MOVIEBOX_PUBLIC_URL", "").rstrip("/")
+PUBLIC_URL = os.environ.get("MOVIEBOX_PUBLIC_URL", "https://aef24bf329f9-moviebox.baby-beamup.club").rstrip("/")
 TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "adc48d20c0956934fb224de5c40bb85d")
 # Optional egress rotation (v1.6.4): set MOVIEBOX_PROXY to a proxy URL —
 # typically a *rotating residential gateway* like
