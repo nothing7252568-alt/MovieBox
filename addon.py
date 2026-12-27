@@ -4666,6 +4666,8 @@ def _keepalive_loop():
     # request's Host header (_note_public_base -> _KEEPALIVE_URL), so the
     # free-tier dyno can't silently lose its keepalive just because
     # PUBLIC_URL was never configured — no more 50s cold boots after idle.
+    # Also warm the platform API (token + proxy pool) so the first stream
+    # request already has a live session and returns cards immediately.
     while True:
         url = PUBLIC_URL or _KEEPALIVE_URL
         if url:
@@ -4673,7 +4675,30 @@ def _keepalive_loop():
                 requests.get(url + "/health", timeout=20)
             except Exception:
                 pass
+        # keep the platform API session warm (bootstrap token if missing)
+        try:
+            if not _AUTH_TOKEN:
+                _bootstrap_token()
+        except Exception:
+            pass
         time.sleep(240)
+
+def _api_warmup_loop():
+    """Bootstrap the platform auth token on startup (background) and keep
+    it alive, so the first stream request is fast and returns cards."""
+    # give the proxy pool a moment to load from disk first
+    time.sleep(3)
+    try:
+        _bootstrap_token()
+    except Exception:
+        pass
+    while True:
+        try:
+            if not _AUTH_TOKEN:
+                _bootstrap_token()
+        except Exception:
+            pass
+        time.sleep(120)
 
 def main():
     # The proxy pool must be ENABLED here: on a cloud host the platform API
@@ -4683,6 +4708,7 @@ def main():
     _FREE_POOL_ON[0] = True
     _pool_load()
     threading.Thread(target=_keepalive_loop, daemon=True).start()
+    threading.Thread(target=_api_warmup_loop, daemon=True).start()
     threading.Thread(target=_free_pool_loop, daemon=True).start()
     threading.Thread(target=_pool_train_loop, daemon=True).start()
     srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
