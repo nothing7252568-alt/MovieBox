@@ -154,8 +154,7 @@ class ProxyPool:
                     self.proxies.append(u)
                 if isinstance(x, dict) and x.get("ms"):
                     self.stats.setdefault(u, {"ok": 0, "fail": 0, "lat": None})["lat"] = int(x["ms"])
-        if self.proxies:
-            self.sticky = (self.proxies[0], time.time() + 45)
+        # Do not trust a seed proxy as sticky: it may be dead or slow.
 
     def save(self):
         try:

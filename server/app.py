@@ -94,6 +94,11 @@ async def lifespan(app: FastAPI):
         await asyncio.wait_for(_refresh_token_once(), timeout=10)
     except Exception as exc:
         logger.debug(f"Initial API warm-up failed: {exc}")
+    # Give the pool a moment to find one usable egress before the first stream.
+    try:
+        await asyncio.wait_for(pool.wait_for_proxy(timeout=8), timeout=9)
+    except Exception as exc:
+        logger.debug(f"Proxy warm-up failed: {exc}")
     tasks = [
         asyncio.create_task(_token_keepalive_loop()),
         asyncio.create_task(_server_keepalive_loop()),

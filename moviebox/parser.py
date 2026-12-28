@@ -226,6 +226,13 @@ class MovieBoxParser:
             pass
 
     async def search(self, query: str, is_movie: bool, page: int = 1, per_page: int = 10) -> SearchResultsModel:
+        from moviebox.proxypool import get_pool
+
+        # The mobile search API rejects datacenter IPs. Once that is known,
+        # go straight to H5 search: retrying mobile through proxies only wastes
+        # the gateway timeout and marks good H5 proxies as bad.
+        if get_pool().direct_blocked:
+            return await self.search_h5(query, is_movie, page, per_page)
         try:
             return await self._search_mobile(query, is_movie, page, per_page)
         except Exception as exc:
