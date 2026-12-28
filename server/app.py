@@ -358,37 +358,78 @@ async def diag_h5b():
         "x-fetc-url": b"h5sec\xa0",
         "x-fetch-thief": b"everyday\xa0",
     }
-    async with httpx.AsyncClient(timeout=15, trust_env=False) as c:
+    hosts = [
+        "https://h5-api.aoneroom.com",
+        "https://h5-api.inmoviebox.com",
+        "https://h5-api.inprovider.com",
+        "https://h5-api6.aoneroom.com",
+        "https://api.inmoviebox.com",
+    ]
+    async with httpx.AsyncClient(timeout=10, trust_env=False) as c:
+        results = {}
+        for host in hosts:
+            item = {}
+            try:
+                hs = dict(headers)
+                hs["Content-Type"] = "application/json"
+                r = await c.post(
+                    host + "/wefeed-h5api-bff/subject/search-suggest",
+                    headers=hs,
+                    content=b'{"keyword":"a","perPage":1}',
+                )
+                item["suggest"] = r.status_code
+                tok = ""
+                try:
+                    tok = _json.loads(r.headers.get("x-user", "{}")).get("token", "")
+                except Exception:
+                    pass
+                item["tok"] = bool(tok)
+                if tok:
+                    h2 = dict(headers)
+                    h2["Content-Type"] = "application/json"
+                    h2["Authorization"] = "Bearer " + tok
+                    r2 = await c.post(
+                        host + "/wefeed-h5api-bff/subject/search",
+                        headers=h2,
+                        content=_json.dumps(
+                            {"keyword": "Inception", "page": 1, "perPage": 5, "subjectType": 0}
+                        ).encode(),
+                    )
+                    item["search"] = r2.status_code
+                    try:
+                        d2 = r2.json()
+                        item["items"] = len((d2.get("data") or {}).get("items") or [])
+                    except Exception:
+                        item["head"] = r2.text[:80]
+            except Exception as e:
+                item["err"] = str(e)[:100]
+            results[host] = item
+        # Also try spoofed Indian IP headers on the main host.
         try:
             hs = dict(headers)
             hs["Content-Type"] = "application/json"
+            hs["X-Forwarded-For"] = "103.87.100.5"
+            hs["X-Real-IP"] = "103.87.100.5"
             r = await c.post(
                 base + "/wefeed-h5api-bff/subject/search-suggest",
                 headers=hs,
                 content=b'{"keyword":"a","perPage":1}',
             )
-            out["suggest"] = r.status_code
-            tok = ""
-            try:
-                tok = _json.loads(r.headers.get("x-user", "{}")).get("token", "")
-            except Exception:
-                pass
-            out["has_token"] = bool(tok)
-            h2 = dict(headers)
-            h2["Content-Type"] = "application/json"
-            h2["Authorization"] = "Bearer " + tok
-            r2 = await c.post(
-                base + "/wefeed-h5api-bff/subject/search",
-                headers=h2,
-                content=_json.dumps(
-                    {"keyword": "Inception", "page": 1, "perPage": 5, "subjectType": 0}
-                ).encode(),
-            )
-            out["search_full"] = r2.status_code
-            out["search_head"] = r2.text[:180]
+            tok = _json.loads(r.headers.get("x-user", "{}")).get("token", "")
+            if tok:
+                h2 = dict(hs)
+                h2["Authorization"] = "Bearer " + tok
+                r2 = await c.post(
+                    base + "/wefeed-h5api-bff/subject/search",
+                    headers=h2,
+                    content=_json.dumps(
+                        {"keyword": "Inception", "page": 1, "perPage": 5, "subjectType": 0}
+                    ).encode(),
+                )
+                results["spoof-ip"] = {"search": r2.status_code, "head": r2.text[:100]}
         except Exception as e:
-            out["error"] = str(e)[:200]
-    return out
+            results["spoof-ip"] = {"err": str(e)[:100]}
+    return results
 
 
 if __name__ == "__main__":
