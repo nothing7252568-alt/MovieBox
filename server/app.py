@@ -320,6 +320,55 @@ async def get_logo():
 async def health_check():
     return {"status": "healthy"}
 
+
+@app.get("/diag/h5")
+async def diag_h5():
+    import json as _json
+    out = {}
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Mobile Safari/537.36",
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "Referer": "https://moviebox01.com/",
+        "Origin": "https://moviebox01.com",
+    }
+    async with httpx.AsyncClient(timeout=15, trust_env=False) as c:
+        try:
+            r = await c.post(
+                "https://h5-api.aoneroom.com/wefeed-h5api-bff/subject/search-suggest",
+                headers=headers,
+                content=b'{"keyword":"a","perPage":1}',
+            )
+            out["suggest_status"] = r.status_code
+            tok = ""
+            try:
+                tok = _json.loads(r.headers.get("x-user", "")).get("token", "")
+            except Exception:
+                pass
+            out["has_token"] = bool(tok)
+            if tok:
+                h2 = dict(headers)
+                h2["Authorization"] = "Bearer " + tok
+                r2 = await c.post(
+                    "https://h5-api.aoneroom.com/wefeed-h5api-bff/subject/search",
+                    headers=h2,
+                    content=b'{"keyword":"Inception","page":1,"perPage":5,"subjectType":0}',
+                )
+                out["search_status"] = r2.status_code
+                out["search_len"] = len(r2.content)
+                out["search_head"] = r2.text[:200]
+        except Exception as e:
+            out["error"] = str(e)[:200]
+        try:
+            r3 = await c.get(
+                "https://api.inmoviebox.com/wefeed-mobile-bff/tab-operating?page=1&tabId=0&version=",
+                headers=headers,
+            )
+            out["mobile_status"] = r3.status_code
+        except Exception as e:
+            out["mobile_error"] = str(e)[:200]
+    return out
+
 if __name__ == "__main__":
     import uvicorn
     logger.info(f"Starting MovieBox Addon on {settings.HOST}:{settings.PORT}")
