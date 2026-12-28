@@ -43,3 +43,4 @@ class Settings:
     VERSION: str = _version
 
 settings = Settings()
+# trigger
