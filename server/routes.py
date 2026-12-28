@@ -190,7 +190,6 @@ async def stream_proxy(request: Request, token: str):
         value = request.headers.get(header)
         if value:
             headers[header.title()] = value
-    logger.info(f"Proxy {request.method} range_in={request.headers.get('range')} forwarded={headers.get('Range')} src={source_url[:60]}")
 
     client = httpx.AsyncClient(
         timeout=httpx.Timeout(connect=10, read=60, write=30, pool=10),
