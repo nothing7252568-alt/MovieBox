@@ -203,32 +203,22 @@ async def extract_streams(matches: list[dict[str, Any]], is_movie: bool, season:
                 except Exception as e:
                     logger.error(f"Error fetching res {res_type} for {item.subject_id}: {e}")
         else:
-            async def fetch_res(res_type):
-                try:
-                    res = await parser.get_download_links(
-                        subject_id=item.subject_id,
-                        resolution=res_type,
-                        is_movie=is_movie,
-                        season=season,
-                        episode=episode
-                    )
-                    return res.file_list
-                except Exception as e:
-                    logger.error(f"Error fetching res {res_type} for {item.subject_id}: {e}")
-                    return []
-                    
-            res_results = await asyncio.gather(*[fetch_res(r) for r in [1080, 720, 480, 360]])
-            for r_list in res_results:
-                for link in r_list:
-                    if not is_movie:
-                        if link.se != season or link.ep != episode:
-                            continue
-                    all_links.append(link)
-            if not all_links:
-                # Fall back to resolution 0 only when no real resolution was found.
-                for link in await fetch_res(0):
+            # One call returns every quality for the episode. Calling this once
+            # per resolution made four duplicate H5 play requests (very slow
+            # when API traffic has to go through a proxy).
+            try:
+                res = await parser.get_download_links(
+                    subject_id=item.subject_id,
+                    resolution=0,
+                    is_movie=is_movie,
+                    season=season,
+                    episode=episode,
+                )
+                for link in res.file_list:
                     if link.se == season and link.ep == episode:
                         all_links.append(link)
+            except Exception as e:
+                logger.error(f"Error fetching links for {item.subject_id}: {e}")
                     
         return (all_links, match)
 

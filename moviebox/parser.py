@@ -21,6 +21,7 @@ class MovieBoxParser:
     def __init__(self, client: MovieBoxClient):
         self.client = client
         self._website_cache: dict[tuple[str, int, int], tuple[float, dict]] = {}
+        self._website_locks: dict[tuple[str, int, int], asyncio.Lock] = {}
 
     WEBSITE_CACHE_TTL = 120
     WEBSITE_BASE = "https://h5-api.aoneroom.com"
@@ -41,6 +42,20 @@ class MovieBoxParser:
         return "".join(out)
 
     async def get_website_play(self, subject_id: str, season: int, episode: int, is_movie: bool) -> dict:
+        se = 0 if is_movie else int(season or 0)
+        ep = 0 if is_movie else int(episode or 0)
+        key = (str(subject_id), se, ep)
+        cached = self._website_cache.get(key)
+        if cached is not None and (time.time() - cached[0]) < self.WEBSITE_CACHE_TTL:
+            return cached[1]
+        lock = self._website_locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            cached = self._website_cache.get(key)
+            if cached is not None and (time.time() - cached[0]) < self.WEBSITE_CACHE_TTL:
+                return cached[1]
+            return await self._get_website_play_impl(subject_id, season, episode, is_movie)
+
+    async def _get_website_play_impl(self, subject_id: str, season: int, episode: int, is_movie: bool) -> dict:
         se = 0 if is_movie else int(season or 0)
         ep = 0 if is_movie else int(episode or 0)
         key = (str(subject_id), se, ep)
