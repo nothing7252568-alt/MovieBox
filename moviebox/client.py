@@ -169,48 +169,111 @@ class MovieBoxClient:
         tmo = timeout or settings.REQUEST_TIMEOUT
         proxy_tmo = min(tmo, 1.5)
         waited_for_pool = False
-        for kind in attempts:
-            proxy = None
-            if kind == "proxy":
-                if pool.has_proxies() and pool.healthy():
-                    proxy = pool.pick()
-                elif not waited_for_pool:
-                    waited_for_pool = True
-                    proxy = await pool.wait_for_proxy(timeout=4.0)
-                elif pool.has_proxies():
-                    proxy = pool.pick()
-                if not proxy:
-                    continue
-            client = _client_for_proxy(proxy, self.client)
-            t0 = time.time()
-            try:
-                if method == "GET":
-                    call = client.get(url, headers=headers, timeout=proxy_tmo if proxy else tmo)
-                else:
-                    call = client.post(url, headers=headers, content=content, timeout=proxy_tmo if proxy else tmo)
-                # Hard cap the whole attempt: httpx timeouts apply per phase,
-                # so a hanging proxy can otherwise take several times longer.
-                resp = await asyncio.wait_for(call, timeout=proxy_tmo if proxy else tmo)
-            except Exception as exc:
-                last_exc = exc
-                if proxy:
-                    pool.mark_bad(proxy, "dead")
-                continue
 
-            blocked = _looks_blocked(resp)
-            if proxy:
+        # On blocked hosts, run proxy attempts in parallel to save time.
+        if pool.should_use_proxy() and not prefer_direct and pool.has_proxies():
+            proxies = []
+            for _ in range(3):
+                p = pool.pick()
+                if p:
+                    proxies.append(p)
+            if not proxies:
+                proxies = []
+                waited_for_pool = True
+                p = await pool.wait_for_proxy(timeout=4.0)
+                if p:
+                    proxies.append(p)
+
+            async def _try_proxy(proxy):
+                nonlocal last_exc
+                client = _client_for_proxy(proxy, self.client)
+                t0 = time.time()
+                try:
+                    if method == "GET":
+                        call = client.get(url, headers=headers, timeout=proxy_tmo)
+                    else:
+                        call = client.post(url, headers=headers, content=content, timeout=proxy_tmo)
+                    resp = await asyncio.wait_for(call, timeout=proxy_tmo)
+                except Exception as exc:
+                    pool.mark_bad(proxy, "dead")
+                    return (None, exc, proxy)
+                blocked = _looks_blocked(resp)
                 if blocked or resp.status_code >= 500:
                     pool.mark_bad(proxy, "block" if blocked else "dead")
-                    last_resp = resp
-                    continue
+                    return (resp, None, proxy)
                 pool.mark_good(proxy, int((time.time() - t0) * 1000))
-                return resp
-            else:
-                pool.note_direct(406 if blocked else resp.status_code)
-                if blocked or resp.status_code >= 500:
-                    last_resp = resp
+                return (resp, None, proxy)
+
+            if proxies:
+                results = await asyncio.gather(*[_try_proxy(p) for p in proxies], return_exceptions=True)
+                for r in results:
+                    if isinstance(r, Exception):
+                        last_exc = r
+                        continue
+                    resp, exc, proxy = r
+                    if exc is not None:
+                        last_exc = exc
+                        continue
+                    if resp is not None and not _looks_blocked(resp) and resp.status_code < 500:
+                        return resp
+                    if resp is not None:
+                        last_resp = resp
+
+            # Direct fallback (usually blocked, but try once).
+            try:
+                client = _client_for_proxy(None, self.client)
+                resp = await asyncio.wait_for(
+                    client.get(url, headers=headers, timeout=tmo) if method == "GET"
+                    else client.post(url, headers=headers, content=content, timeout=tmo),
+                    timeout=tmo,
+                )
+                pool.note_direct(406 if _looks_blocked(resp) else resp.status_code)
+                if not _looks_blocked(resp) and resp.status_code < 500:
+                    return resp
+                last_resp = resp
+            except Exception as exc:
+                last_exc = exc
+        else:
+            # Non-blocked host or prefer_direct: sequential direct-first.
+            for kind in attempts:
+                proxy = None
+                if kind == "proxy":
+                    if pool.has_proxies() and pool.healthy():
+                        proxy = pool.pick()
+                    elif not waited_for_pool:
+                        waited_for_pool = True
+                        proxy = await pool.wait_for_proxy(timeout=4.0)
+                    elif pool.has_proxies():
+                        proxy = pool.pick()
+                    if not proxy:
+                        continue
+                client = _client_for_proxy(proxy, self.client)
+                t0 = time.time()
+                try:
+                    if method == "GET":
+                        call = client.get(url, headers=headers, timeout=proxy_tmo if proxy else tmo)
+                    else:
+                        call = client.post(url, headers=headers, content=content, timeout=proxy_tmo if proxy else tmo)
+                    resp = await asyncio.wait_for(call, timeout=proxy_tmo if proxy else tmo)
+                except Exception as exc:
+                    last_exc = exc
+                    if proxy:
+                        pool.mark_bad(proxy, "dead")
                     continue
-                return resp
+                blocked = _looks_blocked(resp)
+                if proxy:
+                    if blocked or resp.status_code >= 500:
+                        pool.mark_bad(proxy, "block" if blocked else "dead")
+                        last_resp = resp
+                        continue
+                    pool.mark_good(proxy, int((time.time() - t0) * 1000))
+                    return resp
+                else:
+                    pool.note_direct(406 if blocked else resp.status_code)
+                    if blocked or resp.status_code >= 500:
+                        last_resp = resp
+                        continue
+                    return resp
 
         if last_resp is not None:
             return last_resp
