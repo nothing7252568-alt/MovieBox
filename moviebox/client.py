@@ -173,9 +173,9 @@ class MovieBoxClient:
         # On blocked hosts, run proxy attempts in parallel to save time.
         if pool.should_use_proxy() and not prefer_direct and pool.has_proxies():
             proxies = []
-            for _ in range(3):
+            for _ in range(10):
                 p = pool.pick()
-                if p:
+                if p and p not in proxies:
                     proxies.append(p)
             if not proxies:
                 proxies = []
