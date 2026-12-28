@@ -92,7 +92,7 @@ class MovieBoxParser:
             url = f"{base_url}&_={int(time.time() * 1000)}&try={attempt}"
             data: dict = {}
             try:
-                response = await self.client.client.get(url, headers=headers)
+                response = await self.client.request_via_pool("GET", url, headers=headers)
                 if response.status_code == 200:
                     body = response.json()
                     if isinstance(body, dict) and body.get("code", 1) == 0:
@@ -189,7 +189,8 @@ class MovieBoxParser:
                 "Referer": f"{self.WEBSITE_SITE}/",
                 "Origin": self.WEBSITE_SITE,
             }
-            response = await self.client.client.get(
+            response = await self.client.request_via_pool(
+                "GET",
                 f"{self.WEBSITE_BASE}/wefeed-h5api-bff/subject/trending?page=1&perPage=1",
                 headers=headers,
             )

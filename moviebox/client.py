@@ -29,6 +29,24 @@ AUTH_TOKEN = None
 _SHARED_TOKEN: str | None = None
 _SHARED_TOKEN_TIME: float = 0.0
 
+# Reusable httpx clients, one per proxy exit. Direct calls use the caller's own client.
+_PROXY_CLIENTS: dict[str, httpx.AsyncClient] = {}
+
+
+def _client_for_proxy(proxy: str | None, fallback: httpx.AsyncClient) -> httpx.AsyncClient:
+    if not proxy:
+        return fallback
+    client = _PROXY_CLIENTS.get(proxy)
+    if client is None or client.is_closed:
+        client = httpx.AsyncClient(
+            proxy=proxy,
+            timeout=settings.REQUEST_TIMEOUT,
+            follow_redirects=True,
+        )
+        _PROXY_CLIENTS[proxy] = client
+    return client
+
+
 class MovieBoxClient:
     def __init__(self):
         self.host_pool = HOST_POOL
@@ -68,7 +86,7 @@ class MovieBoxClient:
                 spoofed_ip=self.spoofed_ip,
             )
             try:
-                response = await self.client.post(url, headers=headers, content=body.encode())
+                response = await self.request_via_pool("POST", url, headers=headers, content=body.encode())
                 self._absorb_x_user(response.headers)
                 if response.status_code == 200:
                     data = response.json()
@@ -104,6 +122,78 @@ class MovieBoxClient:
         if self.client:
             await self.client.aclose()
 
+    async def request_via_pool(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers=None,
+        content=None,
+        timeout=None,
+    ) -> httpx.Response:
+        """Send one platform request. Try direct first; when the host IP is
+        flagged (403/406/407), retry through a free proxy from the pool."""
+        from moviebox.proxypool import get_pool
+
+        pool = get_pool()
+        attempts = []
+        if pool.should_use_proxy():
+            attempts = ["proxy"] * 3 + ["direct"]
+        else:
+            attempts = ["direct"]
+            if pool.has_proxies():
+                attempts += ["proxy"] * 3
+
+        last_exc = None
+        last_resp = None
+        tmo = timeout or settings.REQUEST_TIMEOUT
+        proxy_tmo = min(tmo, 6.0)
+        waited_for_pool = False
+        for kind in attempts:
+            proxy = None
+            if kind == "proxy":
+                if pool.has_proxies() and pool.healthy():
+                    proxy = pool.pick()
+                elif not waited_for_pool:
+                    waited_for_pool = True
+                    proxy = await pool.wait_for_proxy(timeout=8.0)
+                elif pool.has_proxies():
+                    proxy = pool.pick()
+                if not proxy:
+                    continue
+            client = _client_for_proxy(proxy, self.client)
+            t0 = time.time()
+            try:
+                if method == "GET":
+                    resp = await client.get(url, headers=headers, timeout=proxy_tmo if proxy else tmo)
+                else:
+                    resp = await client.post(url, headers=headers, content=content, timeout=proxy_tmo if proxy else tmo)
+            except Exception as exc:
+                last_exc = exc
+                if proxy:
+                    pool.mark_bad(proxy, "dead")
+                continue
+
+            if proxy:
+                if resp.status_code in (403, 406, 407, 429) or resp.status_code >= 500:
+                    pool.mark_bad(proxy, "block" if resp.status_code in (403, 406, 407) else "dead")
+                    last_resp = resp
+                    continue
+                pool.mark_good(proxy, int((time.time() - t0) * 1000))
+                return resp
+            else:
+                pool.note_direct(resp.status_code)
+                if resp.status_code in (403, 406, 407, 429) or resp.status_code >= 500:
+                    last_resp = resp
+                    continue
+                return resp
+
+        if last_resp is not None:
+            return last_resp
+        if last_exc is not None:
+            raise last_exc
+        raise RuntimeError(f"All attempts exhausted for {method} {url}")
+
     def _absorb_x_user(self, headers: httpx.Headers) -> None:
         x_user = headers.get("x-user", "")
         if x_user:
@@ -136,10 +226,12 @@ class MovieBoxClient:
                     spoofed_ip=self.spoofed_ip
                 )
                 try:
-                    if method == "GET":
-                        response = await self.client.get(url, headers=headers)
-                    else:
-                        response = await self.client.post(url, headers=headers, content=body.encode() if body else b"")
+                    response = await self.request_via_pool(
+                        method,
+                        url,
+                        headers=headers,
+                        content=body.encode() if body else b"",
+                    )
                     
                     self._absorb_x_user(response.headers)
                     
