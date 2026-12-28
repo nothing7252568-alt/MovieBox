@@ -95,6 +95,7 @@ async def _probe(proxy: str) -> int | None:
                 tok = ""
             if not tok:
                 return None
+            t1 = time.time()
             h2 = _h5_headers()
             h2["Authorization"] = "Bearer " + tok
             r2 = await c.post(
@@ -113,7 +114,7 @@ async def _probe(proxy: str) -> int | None:
             items = ((d.get("data") or {}).get("items")) or []
             if not items:
                 return None
-            return int((time.time() - t0) * 1000)
+            return int((time.time() - t1) * 1000)
     except Exception:
         return None
 
@@ -194,7 +195,7 @@ class ProxyPool:
             self.direct_blocked = True
             self.ensure_refresh()
 
-    def mark_good(self, u: str, ms: int):
+    def mark_good(self, u: str, ms: int, sticky: bool = True):
         if not u:
             return
         now = time.time()
@@ -203,7 +204,8 @@ class ProxyPool:
         st["lat"] = int(ms) if st["lat"] is None else int(0.6 * st["lat"] + 0.4 * int(ms))
         self.bad.pop(u, None)
         self.last_ok[u] = now
-        self.sticky = (u, now + 45)
+        if sticky:
+            self.sticky = (u, now + 45)
 
     def mark_bad(self, u: str, kind: str = "dead"):
         if not u:
@@ -344,7 +346,7 @@ class ProxyPool:
                         continue
                     if ms is not None:
                         good.append((u, ms))
-                        self.mark_good(u, ms)
+                        self.mark_good(u, ms, sticky=False)
                         if u not in self.proxies:
                             self.proxies.append(u)
                 fill()

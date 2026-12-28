@@ -316,11 +316,12 @@ class MovieBoxParser:
             headers=h2,
             content=body.encode(),
         )
-        if r.status_code in (403, 406) and len(query.split()) > 3:
-            # Long titles are often rejected as "no content"; retry a short form.
-            short = " ".join(query.split()[:3])
+        if r.status_code in (403, 406):
+            # Retry with a small page and a short keyword: the H5 search endpoint
+            # rejects some long queries and large page sizes with 406.
+            short = " ".join(query.split()[:3]) if len(query.split()) > 3 else query
             body = json.dumps(
-                {"keyword": short, "page": page, "perPage": per_page, "subjectType": 0}
+                {"keyword": short, "page": page, "perPage": min(per_page, 5), "subjectType": 0}
             )
             r = await self.client.request_via_pool(
                 "POST",
