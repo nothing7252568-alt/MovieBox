@@ -200,7 +200,6 @@ async def find_all_matches(title: str, year: str, is_movie: bool, season: int = 
             for sid, lang in fb:
                 if str(sid) in existing:
                     continue
-                import types
                 mock_item = types.SimpleNamespace(
                     subject_id=sid,
                     title=f"{title} [{lang}]",
