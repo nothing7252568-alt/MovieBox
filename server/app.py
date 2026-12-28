@@ -334,8 +334,16 @@ async def diag_mob():
         generate_client_info_and_ua,
         random_spoofed_ip,
     )
+    import os
+
     ua, ci = generate_client_info_and_ua()
     out = {}
+    env = {}
+    for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy", "NO_PROXY", "no_proxy"):
+        v = os.environ.get(k)
+        if v:
+            env[k] = v
+    out["proxy_env"] = env
     hosts = [
         "https://api.inmoviebox.com",
         "https://api.aoneroom.com",
@@ -359,6 +367,38 @@ async def diag_mob():
                 out[host] = {"status": r.status_code, "body": r.text[:140]}
             except Exception as e:
                 out[host] = {"err": repr(e)[:120]}
+    # Now test the real search path with the token from the first host.
+    tok = ""
+    try:
+        import json as _j
+        tok = ((_j.loads(out[hosts[0]]["body"]) if False else {}).get("data") or {})
+    except Exception:
+        tok = ""
+    try:
+        import json as _j
+        body = _j.loads(out[hosts[0]]["body"])
+        tok = (body.get("data") or {}).get("token") or ""
+    except Exception:
+        tok = ""
+    payload = {"keyword": "Inception", "page": 1, "perPage": 5, "subjectType": 0, "tabId": "All"}
+    for label, use_env in (("trust_env_false", False), ("trust_env_true", True)):
+        url = "https://api.inmoviebox.com/wefeed-mobile-bff/subject-api/search/v2"
+        body_str = __import__("json").dumps(payload)
+        h = build_signed_headers(
+            method="POST",
+            url=url,
+            body=body_str,
+            auth_token=tok or None,
+            client_info=ci,
+            user_agent=ua,
+            spoofed_ip=random_spoofed_ip(),
+        )
+        try:
+            async with httpx.AsyncClient(timeout=10, trust_env=use_env, follow_redirects=True) as c2:
+                r2 = await c2.post(url, headers=h, content=body_str.encode())
+                out[label] = {"status": r2.status_code, "body": r2.text[:180]}
+        except Exception as e:
+            out[label] = {"err": repr(e)[:140]}
     return out
 
 
