@@ -354,6 +354,76 @@ async def health_check():
     return {"status": "healthy"}
 
 
+@app.get("/diag/h5d")
+async def diag_h5d():
+    import json as _json
+
+    c = MovieBoxClient()
+    await c.start()
+    p = MovieBoxParser(c)
+    out = {}
+    try:
+        base = p.WEBSITE_BASE
+        headers = {
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "Referer": p.WEBSITE_SITE + "/",
+            "Origin": p.WEBSITE_SITE,
+            "User-Agent": (
+                "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/159.0.0.0 Mobile Safari/537.36"
+            ),
+            "x-client-info": '{"timezone":"Asia/Kolkata"}',
+            "x-request-lang": "en",
+            "x-fetc-url": b"h5sec\xa0",
+            "x-fetch-thief": b"everyday\xa0",
+        }
+        r0 = await c.request_via_pool(
+            "POST", base + "/wefeed-h5api-bff/subject/search-suggest",
+            headers=headers, content=b'{"keyword":"a","perPage":1}',
+        )
+        tok = ""
+        try:
+            tok = _json.loads(r0.headers.get("x-user", "{}")).get("token", "")
+        except Exception:
+            pass
+        h2 = dict(headers)
+        if tok:
+            h2["Authorization"] = "Bearer " + tok
+        body = _json.dumps({"keyword": "Re: Zero", "page": 1, "perPage": 5, "subjectType": 0})
+        r = await c.request_via_pool(
+            "POST", base + "/wefeed-h5api-bff/subject/search", headers=h2, content=body.encode()
+        )
+        d = r.json()
+        items = (d.get("data") or {}).get("items") or []
+        out["search_count"] = len(items)
+        target = items[0] if items else None
+        if target:
+            sid = str(target.get("subjectId") or "")
+            dp = target.get("detailPath") or ""
+            out["sid"] = sid
+            out["detailPath"] = dp
+            out["title"] = target.get("title")
+            out["keys"] = list(target.keys())
+            paths = [
+                f"/wefeed-h5api-bff/subject/detail?subjectId={sid}",
+                f"/wefeed-h5api-bff/subject/detail?subjectId={sid}&detailPath={dp}",
+                f"/wefeed-h5api-bff/subject/detail?subjectId={sid}&se=4&ep=1",
+                f"/wefeed-h5api-bff/detail?subjectId={sid}",
+            ]
+            for path in paths:
+                try:
+                    rr = await c.request_via_pool("GET", base + path, headers=h2)
+                    out[path] = {"s": rr.status_code, "head": rr.text[:700]}
+                except Exception as e:
+                    out[path] = {"e": repr(e)[:120]}
+    except Exception as e:
+        out["err"] = repr(e)[:200]
+    finally:
+        await c.close()
+    return out
+
+
 if __name__ == "__main__":
     import uvicorn
     logger.info(f"Starting MovieBox Addon on {settings.HOST}:{settings.PORT}")
