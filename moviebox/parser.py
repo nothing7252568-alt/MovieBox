@@ -103,13 +103,12 @@ class MovieBoxParser:
         best_times: dict[tuple, int] = {}
         # Refresh links before their signed lifetime ends.
         fresh_window = max(60, settings.SIGNED_URL_TTL - settings.SIGNED_URL_REFRESH_BUFFER)
-        for attempt in range(2):
+        for attempt in range(1):
             # Changing query values bypass the API cache and ask for new signed links.
             url = f"{base_url}&_={int(time.time() * 1000)}&try={attempt}"
             data: dict = {}
             try:
                 response = await self.client.request_via_pool("GET", url, headers=headers)
-                logger.info(f"PLAY attempt={attempt} status={response.status_code} code={response.json().get('code') if response.status_code==200 else None}")
                 if response.status_code == 200:
                     body = response.json()
                     if isinstance(body, dict) and body.get("code", 1) == 0:
