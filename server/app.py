@@ -326,6 +326,67 @@ async def health_check():
     return {"status": "healthy"}
 
 
+@app.get("/diag/h5s")
+async def diag_h5s():
+    import json as _json
+
+    c = MovieBoxClient()
+    await c.start()
+    p = MovieBoxParser(c)
+    out = {}
+    try:
+        base = p.WEBSITE_BASE
+        headers = {
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "Referer": p.WEBSITE_SITE + "/",
+            "Origin": p.WEBSITE_SITE,
+            "User-Agent": (
+                "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/159.0.0.0 Mobile Safari/537.36"
+            ),
+            "x-client-info": '{"timezone":"Asia/Kolkata"}',
+            "x-request-lang": "en",
+            "x-fetc-url": b"h5sec\xa0",
+            "x-fetch-thief": b"everyday\xa0",
+        }
+        r0 = await c.request_via_pool(
+            "POST", base + "/wefeed-h5api-bff/subject/search-suggest",
+            headers=headers, content=b'{"keyword":"a","perPage":1}',
+        )
+        tok = ""
+        try:
+            tok = _json.loads(r0.headers.get("x-user", "{}")).get("token", "")
+        except Exception:
+            pass
+        out["suggest"] = r0.status_code
+        out["h5token"] = bool(tok)
+        h2 = dict(headers)
+        h2["Authorization"] = "Bearer " + tok
+        body = _json.dumps({"keyword": "Inception", "page": 1, "perPage": 5, "subjectType": 0})
+        r = await c.request_via_pool(
+            "POST", base + "/wefeed-h5api-bff/subject/search", headers=h2, content=body.encode()
+        )
+        out["status"] = r.status_code
+        d = r.json()
+        items = (d.get("data") or {}).get("items") or []
+        out["count"] = len(items)
+        if items:
+            item = items[0]
+            out["item"] = {k: item.get(k) for k in list(item.keys())[:15]}
+            sid = str(item.get("subjectId") or "")
+            play = await p.get_website_play(sid, 0, 0, True)
+            streams = play.get("streams") or []
+            out["streams"] = len(streams)
+            if streams:
+                out["s0"] = {k: streams[0].get(k) for k in list(streams[0].keys())[:12]}
+    except Exception as e:
+        out["err"] = repr(e)[:200]
+    finally:
+        await c.close()
+    return out
+
+
 if __name__ == "__main__":
     import uvicorn
     logger.info(f"Starting MovieBox Addon on {settings.HOST}:{settings.PORT}")
