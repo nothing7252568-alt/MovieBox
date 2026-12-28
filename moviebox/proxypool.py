@@ -262,7 +262,7 @@ class ProxyPool:
             return None
         deadline = now + timeout
         if not self.has_proxies():
-            self._empty_wait_until = deadline + 2.0
+            self._empty_wait_until = now + 5.0
         while time.time() < deadline:
             u = self._pick_healthy()
             if u:

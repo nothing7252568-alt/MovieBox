@@ -87,16 +87,11 @@ async def lifespan(app: FastAPI):
     # Start the free proxy pool (needed on cloud hosts whose IP is API-blocked).
     pool = get_pool()
     pool.start()
-    # Wait for the first working proxy before serving, so the first stream
-    # request already has a route and does not time out on a cold pool.
-    try:
-        await asyncio.wait_for(pool.wait_for_proxy(timeout=22.0), timeout=24.0)
-    except Exception as exc:
-        logger.debug(f"Initial proxy wait failed: {exc}")
     # Warm the API once before serving so the very first stream request has a
-    # live token and warm endpoints.
+    # live token and warm endpoints. Keep this short: the host health check
+    # must pass quickly.
     try:
-        await asyncio.wait_for(_refresh_token_once(), timeout=12)
+        await asyncio.wait_for(_refresh_token_once(), timeout=10)
     except Exception as exc:
         logger.debug(f"Initial API warm-up failed: {exc}")
     tasks = [

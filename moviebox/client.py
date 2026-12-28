@@ -156,7 +156,7 @@ class MovieBoxClient:
                     proxy = pool.pick()
                 elif not waited_for_pool:
                     waited_for_pool = True
-                    proxy = await pool.wait_for_proxy(timeout=8.0)
+                    proxy = await pool.wait_for_proxy(timeout=18.0)
                 elif pool.has_proxies():
                     proxy = pool.pick()
                 if not proxy:
