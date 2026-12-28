@@ -15,6 +15,7 @@ from fastapi.responses import FileResponse, HTMLResponse
 from config import settings
 from logger import logger
 from moviebox.client import MovieBoxClient
+from moviebox.parser import MovieBoxParser
 from server.routes import router as main_router
 
 from fastapi.staticfiles import StaticFiles
@@ -35,7 +36,13 @@ async def _refresh_token_once() -> bool:
         timeout=settings.REQUEST_TIMEOUT, follow_redirects=True
     )
     try:
-        return await client._login()
+        ok = await client._login()
+        # Warm the H5 API too: search and streams use the H5 endpoint.
+        try:
+            await MovieBoxParser(client)._ensure_h5_token()
+        except Exception as exc:
+            logger.debug(f"H5 API warm-up failed: {exc}")
+        return ok
     finally:
         await client.close()
 
@@ -48,14 +55,15 @@ async def _ping_once(target: str) -> int:
 
 
 async def _token_keepalive_loop() -> None:
-    """Refresh the MovieBox guest token in the background so it never goes stale."""
+    """Keep the MovieBox API warm (guest token + H5 endpoint) so the first
+    stream request already has a live session and returns cards."""
     while True:
         try:
             ok = await _refresh_token_once()
             if ok:
-                logger.debug("Token keep-alive refreshed")
+                logger.debug("API keep-alive refreshed")
         except Exception as exc:
-            logger.debug(f"Token keep-alive failed: {exc}")
+            logger.debug(f"API keep-alive failed: {exc}")
         await asyncio.sleep(max(5, settings.KEEP_ALIVE_INTERVAL))
 
 
@@ -75,6 +83,12 @@ async def _server_keepalive_loop() -> None:
 
 @contextlib.asynccontextmanager
 async def lifespan(app: FastAPI):
+    # Warm the API once before serving so the very first stream request has a
+    # live token and warm endpoints.
+    try:
+        await asyncio.wait_for(_refresh_token_once(), timeout=10)
+    except Exception as exc:
+        logger.debug(f"Initial API warm-up failed: {exc}")
     tasks = [
         asyncio.create_task(_token_keepalive_loop()),
         asyncio.create_task(_server_keepalive_loop()),

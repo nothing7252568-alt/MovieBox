@@ -131,13 +131,13 @@ def parse_config(config_str: str) -> dict:
 @router.get("/{config}/manifest.json")
 async def manifest_endpoint(request: Request, config: str) -> Manifest:
     manifest = get_manifest()
-    manifest.logo = str(request.base_url) + "logo.png"
+    manifest.logo = _public_base_url(request) + "/logo.png"
     return manifest
 
 @router.get("/manifest.json")
 async def manifest_endpoint_no_config(request: Request) -> Manifest:
     manifest = get_manifest()
-    manifest.logo = str(request.base_url) + "logo.png"
+    manifest.logo = _public_base_url(request) + "/logo.png"
     return manifest
 
 def _no_cache(response: Response) -> None:
