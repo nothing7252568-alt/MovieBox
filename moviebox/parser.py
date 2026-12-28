@@ -103,7 +103,7 @@ class MovieBoxParser:
         best_times: dict[tuple, int] = {}
         # Refresh links before their signed lifetime ends.
         fresh_window = max(60, settings.SIGNED_URL_TTL - settings.SIGNED_URL_REFRESH_BUFFER)
-        for attempt in range(3):
+        for attempt in range(2):
             # Changing query values bypass the API cache and ask for new signed links.
             url = f"{base_url}&_={int(time.time() * 1000)}&try={attempt}"
             data: dict = {}
@@ -136,7 +136,7 @@ class MovieBoxParser:
                         best_times[stream_key] = t or 0
                 if not data.get("streams") or all_fresh:
                     break
-            await asyncio.sleep(0.15)
+            await asyncio.sleep(0.05)
         if best_streams:
             best["streams"] = list(best_streams.values())
         data = best
