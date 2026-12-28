@@ -117,6 +117,10 @@ async def lifespan(app: FastAPI):
         await asyncio.wait_for(_refresh_token_once(), timeout=10)
     except Exception as exc:
         logger.debug(f"Initial API warm-up failed: {exc}")
+    # Cloud hosts are blocked by the mobile search API. Skip direct mobile
+    # search there so requests go straight to H5 search.
+    if getattr(settings, "KEEP_ALIVE_URL", "").strip():
+        get_pool().direct_blocked = True
     # Give the pool a moment to find one usable egress before the first stream.
     try:
         await asyncio.wait_for(pool.wait_for_proxy(timeout=5), timeout=6)
