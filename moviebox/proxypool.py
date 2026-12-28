@@ -117,6 +117,24 @@ async def _probe(proxy: str) -> int | None:
             items = ((d.get("data") or {}).get("items")) or []
             if not items:
                 return None
+            # Verify the play endpoint works (streams), not just search.
+            it = items[0] if isinstance(items[0], dict) else {}
+            sid = it.get("subjectId") or it.get("subject_id")
+            dp = it.get("detailPath") or ""
+            if sid:
+                play_url = H5_API + "/wefeed-h5api-bff/subject/play?subjectId=" + str(sid) + "&se=0&ep=0&detailPath=" + str(dp) + "&streamSignType=1"
+                r3 = await c.get(play_url, headers=h2, timeout=3.5)
+                if r3.status_code >= 400:
+                    return None
+                try:
+                    d3 = r3.json()
+                except Exception:
+                    return None
+                if int(d3.get("code") or 0) != 0:
+                    return None
+                streams = (d3.get("data") or {}).get("streams") or []
+                if not streams:
+                    return None
             return int((time.time() - t1) * 1000)
     except Exception:
         return None
