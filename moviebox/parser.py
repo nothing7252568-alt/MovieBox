@@ -1,4 +1,5 @@
 import asyncio
+import json
 import re
 import time
 import uuid
@@ -225,6 +226,13 @@ class MovieBoxParser:
             pass
 
     async def search(self, query: str, is_movie: bool, page: int = 1, per_page: int = 10) -> SearchResultsModel:
+        try:
+            return await self._search_mobile(query, is_movie, page, per_page)
+        except Exception as exc:
+            logger.warning(f"Mobile search blocked ({exc}); using H5 search")
+            return await self.search_h5(query, is_movie, page, per_page)
+
+    async def _search_mobile(self, query: str, is_movie: bool, page: int = 1, per_page: int = 10) -> SearchResultsModel:
         allowed_types = self.MOVIE_SUBJECT_TYPES if is_movie else self.SERIES_SUBJECT_TYPES
         # Ask for all types, then filter locally. This keeps anime and episodic titles.
         payload = {
@@ -250,8 +258,6 @@ class MovieBoxParser:
             return SearchResultsModel.model_validate(data)
         except ValueError:
             # API-level failure on search/v2: retry the legacy search endpoint.
-            # Transport exhaustion (RuntimeError) is not retried here, which
-            # keeps a blocked/slow attempt from doubling the request time.
             payload.pop("tabId", None)
             data = await self.client.post("/wefeed-mobile-bff/subject-api/search", payload)
 
@@ -262,6 +268,75 @@ class MovieBoxParser:
 
             data["items"] = items
             return SearchResultsModel.model_validate(data)
+
+    async def search_h5(self, query: str, is_movie: bool, page: int = 1, per_page: int = 10) -> SearchResultsModel:
+        """Search through the H5 site API, which works from datacenter IPs via the proxy pool."""
+        allowed_types = self.MOVIE_SUBJECT_TYPES if is_movie else self.SERIES_SUBJECT_TYPES
+        headers = {
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "Referer": self.WEBSITE_SITE + "/",
+            "Origin": self.WEBSITE_SITE,
+            "User-Agent": (
+                "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/159.0.0.0 Mobile Safari/537.36"
+            ),
+            "x-client-info": '{"timezone":"Asia/Kolkata"}',
+            "x-request-lang": "en",
+            "x-fetc-url": b"h5sec\xa0",
+            "x-fetch-thief": b"everyday\xa0",
+        }
+        token = ""
+        try:
+            r0 = await self.client.request_via_pool(
+                "POST",
+                self.WEBSITE_BASE + "/wefeed-h5api-bff/subject/search-suggest",
+                headers=headers,
+                content=b'{"keyword":"a","perPage":1}',
+            )
+            token = json.loads(r0.headers.get("x-user", "{}")).get("token", "")
+        except Exception:
+            token = getattr(self.client, "h5_token", "") or ""
+        h2 = dict(headers)
+        if token:
+            h2["Authorization"] = "Bearer " + token
+        body = json.dumps(
+            {"keyword": query, "page": page, "perPage": per_page, "subjectType": 0}
+        )
+        r = await self.client.request_via_pool(
+            "POST",
+            self.WEBSITE_BASE + "/wefeed-h5api-bff/subject/search",
+            headers=h2,
+            content=body.encode(),
+        )
+        if r.status_code >= 400:
+            raise RuntimeError(f"H5 search status {r.status_code}")
+        d = r.json()
+        rows = (d.get("data") or {}).get("items") or []
+        items = []
+        for it in rows:
+            if it.get("subjectType") not in allowed_types:
+                continue
+            title = it.get("title") or ""
+            if not title or not it.get("subjectId"):
+                continue
+            items.append(
+                {
+                    "subjectId": str(it.get("subjectId")),
+                    "title": title,
+                    "releaseDate": it.get("releaseDate") or "1970-01-01",
+                    "subjectType": it.get("subjectType") or 0,
+                    "corner": it.get("corner") or "",
+                    "dubs": it.get("dubs") or [],
+                    "detailPath": it.get("detailPath") or "",
+                }
+            )
+        return SearchResultsModel.model_validate(
+            {
+                "pager": {"page": page, "hasMore": len(rows) >= per_page, "nextPage": page + 1},
+                "items": items,
+            }
+        )
 
     async def get_ugc_first(self, subject_id: str) -> dict:
         return await self.client.get(f"/wefeed-mobile-bff/ugc/video/first-by-subject?subjectId={subject_id}")
