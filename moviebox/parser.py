@@ -455,7 +455,8 @@ class MovieBoxParser:
                     files.append(vf)
                 if files:
                     return DownloadableFilesModel(pager=PagerModel(has_more=False), file_list=files)
-        except Exception:
+        except Exception as e:
+            logger.error(f"Play error {subject_id}: {e}")
             pass
 
         try:
