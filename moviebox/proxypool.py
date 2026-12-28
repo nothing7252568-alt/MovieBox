@@ -45,8 +45,8 @@ DEFAULT_SOURCES = [
 
 SAMPLE = 300
 CONCURRENCY = 40
-BOOT_TARGET = 32
-REFRESH_DEADLINE = 28.0
+BOOT_TARGET = 40
+REFRESH_DEADLINE = 60.0
 BAD_DEAD = 90.0
 BAD_BLOCK = 300.0
 
@@ -77,7 +77,7 @@ async def _probe(proxy: str) -> int | None:
     t0 = time.time()
     try:
         async with httpx.AsyncClient(
-            proxy=proxy, timeout=3.5, trust_env=False, follow_redirects=True
+            proxy=proxy, timeout=3.0, trust_env=False, follow_redirects=True
         ) as c:
             headers = _h5_headers()
             r = await c.post(
@@ -102,7 +102,7 @@ async def _probe(proxy: str) -> int | None:
                 content=json.dumps(
                     {"keyword": "conan", "page": 1, "perPage": 0, "subjectType": 0}
                 ).encode(),
-                timeout=5.0,
+                timeout=3.5,
             )
             if r2.status_code >= 400:
                 return None
@@ -382,7 +382,7 @@ class ProxyPool:
             try:
                 now = time.time()
                 if not self.refreshing:
-                    if len(self.healthy()) < 3 and now - self.last_refresh > 20:
+                    if len(self.healthy()) < 6 and now - self.last_refresh > 20:
                         self.ensure_refresh()
                     elif now - self.last_refresh > 240:
                         self.ensure_refresh()

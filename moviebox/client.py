@@ -72,9 +72,12 @@ class MovieBoxClient:
 
     async def _login(self) -> bool:
         """Get a fresh guest token with the visitor-login endpoint."""
+        from moviebox.proxypool import get_pool
+
         path = "/wefeed-mobile-bff/user-api/visitor-login"
         body = "{}"
-        for base in self.host_pool:
+        hosts = self.host_pool[:2] if get_pool().should_use_proxy() else self.host_pool
+        for base in hosts:
             url = f"{base}{path}"
             headers = build_signed_headers(
                 method="POST",
@@ -138,16 +141,16 @@ class MovieBoxClient:
         pool = get_pool()
         attempts = []
         if pool.should_use_proxy():
-            attempts = ["proxy"] * 2 + ["direct"]
+            attempts = ["proxy"] * 3 + ["direct"]
         else:
             attempts = ["direct"]
             if pool.has_proxies():
-                attempts += ["proxy"] * 2
+                attempts += ["proxy"] * 3
 
         last_exc = None
         last_resp = None
         tmo = timeout or settings.REQUEST_TIMEOUT
-        proxy_tmo = min(tmo, 3.5)
+        proxy_tmo = min(tmo, 2.8)
         waited_for_pool = False
         for kind in attempts:
             proxy = None
@@ -210,11 +213,16 @@ class MovieBoxClient:
                 pass
 
     async def _request(self, method: str, path_and_query: str, body: str | None = None) -> tuple[str, httpx.Response]:
+        from moviebox.proxypool import get_pool
+
         last_exception = None
         retry_statuses = {403, 406, 407, 429, 500, 502, 503, 504}
-        
-        for attempt in range(2):
-            for base in self.host_pool:
+        use_proxy = get_pool().should_use_proxy()
+        hosts = [self.active_base] if use_proxy else self.host_pool
+        rounds = 1 if use_proxy else 2
+
+        for attempt in range(rounds):
+            for base in hosts:
                 url = f"{base}{path_and_query}"
                 headers = build_signed_headers(
                     method=method,
