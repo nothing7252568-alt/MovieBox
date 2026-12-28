@@ -336,8 +336,11 @@ async def diag_mob():
     )
     import os
 
+    import json as _j
+
     ua, ci = generate_client_info_and_ua()
     out = {}
+    tok = ""
     env = {}
     for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy", "NO_PROXY", "no_proxy"):
         v = os.environ.get(k)
@@ -365,21 +368,13 @@ async def diag_mob():
             try:
                 r = await c.post(url, headers=h, content=b"{}")
                 out[host] = {"status": r.status_code, "body": r.text[:140]}
+                if not tok:
+                    try:
+                        tok = ((r.json().get("data") or {}).get("token")) or ""
+                    except Exception:
+                        pass
             except Exception as e:
                 out[host] = {"err": repr(e)[:120]}
-    # Now test the real search path with the token from the first host.
-    tok = ""
-    try:
-        import json as _j
-        tok = ((_j.loads(out[hosts[0]]["body"]) if False else {}).get("data") or {})
-    except Exception:
-        tok = ""
-    try:
-        import json as _j
-        body = _j.loads(out[hosts[0]]["body"])
-        tok = (body.get("data") or {}).get("token") or ""
-    except Exception:
-        tok = ""
     payload = {"keyword": "Inception", "page": 1, "perPage": 5, "subjectType": 0, "tabId": "All"}
     for label, use_env in (("trust_env_false", False), ("trust_env_true", True)):
         url = "https://api.inmoviebox.com/wefeed-mobile-bff/subject-api/search/v2"
