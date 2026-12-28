@@ -394,6 +394,25 @@ async def diag_mob():
                 out[label] = {"status": r2.status_code, "body": r2.text[:180]}
         except Exception as e:
             out[label] = {"err": repr(e)[:140]}
+    # Variant: region IN in client info + Indian IP headers.
+    try:
+        ci_in = ci.replace('"region":"US"', '"region":"IN"')
+        h = build_signed_headers(
+            method="POST",
+            url=url,
+            body=body_str,
+            auth_token=tok or None,
+            client_info=ci_in,
+            user_agent=ua,
+            spoofed_ip="103.241.224.5",
+        )
+        h["X-Real-IP"] = "103.241.224.5"
+        h["CF-Connecting-IP"] = "103.241.224.5"
+        async with httpx.AsyncClient(timeout=10, trust_env=False, follow_redirects=True) as c2:
+            r2 = await c2.post(url, headers=h, content=body_str.encode())
+            out["region_in"] = {"status": r2.status_code, "body": r2.text[:220]}
+    except Exception as e:
+        out["region_in"] = {"err": repr(e)[:140]}
     return out
 
 
