@@ -326,50 +326,6 @@ async def health_check():
     return {"status": "healthy"}
 
 
-@app.get("/diag/mob2")
-async def diag_mob2():
-    import json as _json
-    from moviebox.crypto import build_signed_headers
-
-    out = {}
-    c = MovieBoxClient()
-    c.client = httpx.AsyncClient(timeout=8.0, follow_redirects=True)
-    try:
-        await c._login()
-        out["token"] = bool(c.runtime_token)
-        body = _json.dumps(
-            {"keyword": "Inception", "page": 1, "perPage": 10, "subjectType": 0, "tabId": "All"}
-        )
-        for region, host in (
-            ("US", "https://api.inmoviebox.com"),
-            ("IN", "https://api.inmoviebox.com"),
-            ("IN", "https://api.aoneroom.com"),
-            ("US", "https://api.aoneroom.com"),
-        ):
-            ci = c.client_info.replace('"region":"US"', f'"region":"{region}"')
-            url = host + "/wefeed-mobile-bff/subject-api/search/v2"
-            h = build_signed_headers(
-                method="POST",
-                url=url,
-                auth_token=c.runtime_token,
-                client_info=ci,
-                user_agent=c.user_agent,
-                spoofed_ip=c.spoofed_ip,
-                body=body,
-            )
-            key = f"{region}-{host.split('//')[1].split('.')[0]}"
-            try:
-                r = await c.client.post(url, headers=h, content=body.encode())
-                out[key] = {"s": r.status_code, "b": r.text[:160]}
-            except Exception as e:
-                out[key] = {"e": repr(e)[:120]}
-    finally:
-        await c.client.aclose()
-    return out
-
-
-
-
 if __name__ == "__main__":
     import uvicorn
     logger.info(f"Starting MovieBox Addon on {settings.HOST}:{settings.PORT}")
