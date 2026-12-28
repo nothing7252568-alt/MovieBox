@@ -1,1 +1,1 @@
-web: python3 addon.py
+web: python3 -u main.py

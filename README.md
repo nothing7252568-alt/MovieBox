@@ -1,149 +1,161 @@
-# MovieBox — Stremio Addon
+# Stremio MovieBox
 
-Stremio addon for **movieboxonline.net**. It gives stream cards for the titles
-you already open in Stremio and plays them from the site's own CDN.
+A lightweight and fast self hosted MovieBox addon for Stremio.
+
+## Overview
+
+This Stremio addon proxies and scrapes streams from MovieBox or ShowBox backend APIs and delivers them to your Stremio client. It is designed for simplicity, low overhead, and speed, making it suitable for self hosting in low resource environments.
 
 ## Features
 
-- 🎯 **Streams only** — no catalogs, so nothing is added to Stremio's Discover
-- 🖼 **IMDb metadata** — Cinemeta / IMDb / TMDB title matching
-- ⚡ **Direct CDN playback** — every card is the CDN's own MP4 URL, with the
-  `Referer` the CDN asks for. Video bytes never pass through this server
-- 🎞 **Every season, every dub** — one card per audio language, in H.264, so
-  a HEVC-only copy is never the only card (Hindi, English and Original also
-  get a 480p copy)
-- 🗣 **MovieBox-style naming** — `Movie Name [Hindi]` with a
-  `Language: Hindi | Quality: 1080p | Codec: H.264` description
+* **Movies & Series:** Supports Stremio Cinemeta metadata.
+* **Lightweight:** Minimal architecture with no unnecessary abstractions.
+* **Fast Resolution:** Asynchronous scraping from backend providers.
 
-## How playback works
+## Project Structure
 
-The manifest exposes one resource only: `stream`. There are no catalogs and no
-`/catalog/` route.
-
-1. Stremio asks for `stream/{movie|series}/tt…[:season:episode]`.
-2. The addon matches the title and asks the site's own web API
-   (`h5-api.aoneroom.com/wefeed-h5api-bff`, the backend behind
-   movieboxonline.net): `subject/search`, then `detail` (the dub list), then
-   `subject/download` with the season and episode (falling back to
-   `subject/play` if needed). This prioritizes the responsive endpoint for
-   first-open playback while retaining the alternate source path.
-3. Each file's **CDN URL** becomes the stream URL unchanged. The CDN only
-   wants a `movieboxonline.net` Referer, so the card carries
-   `behaviorHints.proxyHeaders.request` with that Referer (and the source's
-   cookie / signed header when it sends one). The player reads the CDN
-   directly — zero video bytes through this server.
-4. Hindi, English and Original also get a 480p card when a 1080p file exists,
-   so a slow line still plays.
-5. Subtitles come from the same API: 14+ languages, converted to WebVTT on
-   `/subvtt/…` (small text only).
-6. If the web API does not answer, the addon falls back to the mobile app
-   catalogue (`ugc/…`), and DASH-only sources still ride the text-only HLS
-   bridge (`/hls/…`).
-
-### Why not `play-info`
-
-`subject-api/play-info` answers a guest with a decoy: one 23-second, 0.8 MB
-clip for every title (the vendor's "update the app" notice). The addon uses
-that endpoint only as a fallback, and drops every answer that comes from
-`macdn.aoneroom.com`, has a placeholder `&t=1` stamp or lasts under two
-minutes, so a title without a real source shows no card instead of the advert.
-
-Signed CDN links live a few hours. Cards are cached for 30 minutes, play rows
-for 10, and an expired link is never handed to the player.
-
-## Environment variables
-
-| Var | Default | Purpose |
-| --- | --- | --- |
-| `PORT` | `7000` | server port |
-| `MOVIEBOX_PUBLIC_URL` | — | enables the anti-sleep keep-alive |
-| `TMDB_API_KEY` | shared key | IMDb resolution fallback |
-| `STREAM_PROXY` | `off` | `off` = direct URLs, `auto` = proxy only CDNs that reject players, `on` = proxy all (web-API cards are always direct) |
-| `MOVIEBOX_PROXY` | — | optional egress proxy for platform API calls |
-| `MOVIEBOX_PROXY_LIST` | — | comma-separated egress proxy pool |
-| `MOVIEBOX_PROXY_SOURCE` | public list | URL of the auto-refreshed free proxy list |
-| `SCRAPEDO_TOKEN` | — | optional egress fallback (rotating residential exits) |
-
-## When the deploy shows no streams
-
-The platform API answers `403` / `406` to datacenter IPs (Render, Railway,
-Fly, VPS). A home IP is not flagged, so the addon works on localhost and can
-show zero cards once deployed. The addon handles this alone by routing blocked
-calls through its free proxy pool, but free proxies are slow and often dead.
-
-Open `https://<your-service>/health` and read these fields:
-
-| Field | Meaning |
-| --- | --- |
-| `auth_token` | `false` = no token, so no call can succeed |
-| `free_pool` | working proxy exits the addon found (0 = none) |
-| `last_platform_error` | last failing status, host and path |
-| `platform_circuit` | `open` = the addon is silent for 5 minutes after 4 failures |
-
-If `last_platform_error` shows `http403` / `http406`, the host IP is flagged.
-Confirmed on Render: every API host answers `403 FORBIDDEN` to the datacenter
-IP, with and without `X-Forwarded-For`. Check it yourself with
-`https://<your-service>/debug/ping?k=mbx-dbg-7f3a` — the `tab_hosts` list shows
-the real status of each host.
-
-One call now tries 3 pool exits, then Scrape.do, then direct, and stops after
-14 seconds so the player still gets an answer. Two reliable fixes:
-
-1. **Scrape.do (free tier, 1000 calls/month)** — create a token and set
-   `SCRAPEDO_TOKEN`. Blocked calls then ride residential exits.
-2. **Rotating residential proxy** — set `MOVIEBOX_PROXY` to
-   `http://user:pass@gate.host:port`, or put several in `MOVIEBOX_PROXY_LIST`.
-
-Then restart the service. `/health` must show `free_pool` above 0 or a
-`scrape_do` token before streams appear.
-
-### Stream proxy and playback
-
-`STREAM_PROXY=auto` (default) keeps the server out of the way except where it
-must step in. Measured on the CDNs:
-
-| Host | Request | Answer |
-| --- | --- | --- |
-| `bcdnxw.hakunaymatata.com` (web API) | browser User-Agent + site `Referer` | `206` — works |
-| `bcdnxw.hakunaymatata.com` | no `Referer` | `429` |
-| `bcdn.hakunaymatata.com` (app API) | app User-Agent | `206` — works |
-| `bcdn.hakunaymatata.com` | any other User-Agent | `428 Forbidden` |
-
-Web-API cards are always direct: the card carries the Referer the CDN wants,
-so the player reads the CDN itself. Old app-API cards on the UA-locked host
-still ride `/proxy/<token>`, which sends the app User-Agent.
-
-- `Range` requests are forwarded; `206 Partial Content` and `Content-Range`
-  are kept, so seeking works
-- `HEAD` and `OPTIONS` are answered, so players that probe first also work
-- `Access-Control-Allow-Origin: *` is sent, so browser players work
-- bytes are streamed in 64 KB chunks, never buffered in memory
-- only the source's own CDN hosts are allowed
-
-Note: in `auto` mode the video bytes pass through this server. Render's free
-plan allows 100 GB a month, about 58 films at 1.7 GB each. `STREAM_PROXY=off`
-returns direct URLs and no server bandwidth, but then only a player that can
-send the app User-Agent will play them.
-
-## Self-hosting (Render)
-
-1. Push this repo to GitHub and create a **Web Service** on Render
-   (runtime: **Docker**).
-2. Add the environment variable
-   `MOVIEBOX_PUBLIC_URL = https://<your-service>.onrender.com`.
-3. Install in Stremio: `https://<your-service>.onrender.com/manifest.json`
-
-When the host uses a reverse proxy with an internal container port, set
-`MOVIEBOX_PUBLIC_URL` to the public HTTPS hostname without the internal port.
-Then install the addon from `https://<your-host>/manifest.json`. No public URL
-is hardcoded in the code.
-
-## Tests
-
-```
-python3 test_moviebox.py
+```text
+server/
+    app.py         # FastAPI application entrypoint
+    routes.py      # Stremio API endpoints
+    manifest.py    # Stremio Manifest configuration
+moviebox/
+    client.py      # HTTP Client handling proxying, signing, and tokens
+    crypto.py      # Utilities for request signing and hashing
+    parser.py      # Logic for parsing backend responses
+    models.py      # Minimal data models for validation
+streaming/
+    provider.py    # Matches Cinemeta data to MovieBox entries
+    metadata.py    # Fetches metadata from Cinemeta
+config.py          # Centralized configuration
+logger.py          # Standard structured logging
 ```
 
----
-*This addon reads movieboxonline.net for personal use. All content belongs to
-the original platform.*
+## Run with Python
+
+Requires Python 3.12 or newer.
+
+```bash
+pip install -r requirements.txt
+python main.py
+```
+
+The addon will be available at `http://localhost:8000`. To install it, paste `http://localhost:8000/manifest.json` into your Stremio search bar.
+
+## Environment Variables
+
+You can customize the addon with these environment variables.
+
+<table>
+  <tr>
+    <th>Variable</th>
+    <th>Description</th>
+    <th>Default</th>
+  </tr>
+  <tr>
+    <td><code>PORT</code></td>
+    <td>Port to run the FastAPI app</td>
+    <td><code>8000</code></td>
+  </tr>
+  <tr>
+    <td><code>HOST</code></td>
+    <td>Host interface to bind to</td>
+    <td><code>0.0.0.0</code></td>
+  </tr>
+  <tr>
+    <td><code>REQUEST_TIMEOUT</code></td>
+    <td>Timeout for backend requests</td>
+    <td><code>15</code></td>
+  </tr>
+  <tr>
+    <td><code>LOG_LEVEL</code></td>
+    <td>Application logging level</td>
+    <td><code>INFO</code></td>
+  </tr>
+  <tr>
+    <td><code>MOVIEBOX_SECRET_KEY_DEFAULT</code></td>
+    <td>Default signing key</td>
+    <td>provided internally</td>
+  </tr>
+  <tr>
+    <td><code>HTTPS_PROXY</code>, <code>HTTP_PROXY</code></td>
+    <td>Outbound proxy for MovieBox API. Use an India proxy if the host region gets a 403 region error.</td>
+    <td>not set</td>
+  </tr>
+  <tr>
+    <td><code>NO_PROXY</code></td>
+    <td>Hosts that should not use the proxy. Keep Cinemeta, MovieBox website, and localhost direct.</td>
+    <td>not set</td>
+  </tr>
+  <tr>
+    <td><code>KEEP_ALIVE_URL</code></td>
+    <td>Public addon URL for self-ping. Render sets <code>RENDER_EXTERNAL_URL</code> automatically.</td>
+    <td>empty</td>
+  </tr>
+  <tr>
+    <td><code>KEEP_ALIVE_INTERVAL</code></td>
+    <td>Seconds between token refresh and self-ping. Minimum is 5.</td>
+    <td><code>300</code></td>
+  </tr>
+  <tr>
+    <td><code>SIGNED_URL_TTL</code></td>
+    <td>Assumed signed CDN link lifetime in seconds. Links tested playable past 2 hours.</td>
+    <td><code>7200</code></td>
+  </tr>
+  <tr>
+    <td><code>SIGNED_URL_REFRESH_BUFFER</code></td>
+    <td>Seconds before TTL when links are refreshed.</td>
+    <td><code>600</code></td>
+  </tr>
+  <tr>
+    <td><code>STREAM_PROXY</code></td>
+    <td>Play streams through the addon. It adds the CDN Referer/User-Agent headers and supports Range requests. Set to <code>0</code> to return direct CDN links.</td>
+    <td><code>1</code></td>
+  </tr>
+  <tr>
+    <td><code>STREAM_PROXY_HOSTS</code></td>
+    <td>Comma-separated CDN domains allowed through the stream proxy. Subdomains are included.</td>
+    <td><code>hakunaymatata.com,aoneroom.com</code></td>
+  </tr>
+  <tr>
+    <td><code>STREAM_PROXY_SECRET</code></td>
+    <td>Secret used to sign stream proxy links. Set a long random value in production. If empty, a random secret is generated at startup, so links stop working after a restart.</td>
+    <td>empty</td>
+  </tr>
+  <tr>
+    <td><code>STREAM_PROXY_TTL</code></td>
+    <td>Lifetime of a signed stream proxy link in seconds. An expired link returns HTTP 400. Reload the stream list to get a new link.</td>
+    <td><code>3600</code></td>
+  </tr>
+  <tr>
+    <td><code>PUBLIC_BASE_URL</code></td>
+    <td>Public URL of the addon, used to build proxied stream links. Falls back to <code>KEEP_ALIVE_URL</code> and then the request host.</td>
+    <td>empty</td>
+  </tr>
+</table>
+
+## Deploy
+
+Use this start command on the host:
+
+```bash
+python main.py
+```
+
+The app binds to `0.0.0.0` and uses the host `PORT` variable. Asset paths are based on the project folder, so the app works even when started from another working directory.
+
+1. Set `HTTPS_PROXY` and `HTTP_PROXY` only if the host gets a MovieBox region error. Add `NO_PROXY=v3-cinemeta.strem.io,cinemeta-live.strem.io,h5-api.aoneroom.com,moviebox01.com,localhost,127.0.0.1` with it.
+2. On a free host, set `KEEP_ALIVE_URL=https://your-addon.example.com` so the addon pings its own `/health` endpoint.
+3. After deploy, open `https://your-addon.example.com/health` and `https://your-addon.example.com/manifest.json`.
+4. Set `PUBLIC_BASE_URL=https://your-addon.example.com` so proxied stream links use the public HTTPS URL. `KEEP_ALIVE_URL` also works as a fallback.
+5. Set `STREAM_PROXY_SECRET` to a long random value (for example 32+ characters). This signs proxy links, so nobody can use the addon as an open proxy. Use the same value on all workers.
+6. Install the public manifest URL in Stremio. Do not use a localhost URL.
+
+## Development
+
+The project uses `uv` for dependency management.
+
+1. Install `uv`: `pip install uv`
+2. Sync dependencies: `uv sync`
+3. Run the server: `uv run python main.py`
+4. Or run in dev mode: `uv run fastapi dev server/app.py`
