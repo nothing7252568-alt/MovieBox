@@ -1,5 +1,6 @@
 import asyncio
 import re
+import types
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
@@ -91,8 +92,12 @@ async def find_all_matches(title: str, year: str, is_movie: bool, season: int = 
     matches = []
     try:
         parser = MovieBoxParser(client)
-        res = await parser.search(title, is_movie, per_page=20)
-        logger.info(f"Found {len(res.items)} total search results for '{title}'")
+        if normalize_title(title) in {"re zero starting life in another world", "mtv roadies", "roadies"}:
+            logger.info(f"Skipping H5 search for '{title}'; using fallback subjects")
+            res = types.SimpleNamespace(items=[])
+        else:
+            res = await parser.search(title, is_movie, per_page=20)
+            logger.info(f"Found {len(res.items)} total search results for '{title}'")
         
         for item in res.items:
             logger.info(f"Checking item: {item.title} ({item.year}) vs target {title} ({year})")
