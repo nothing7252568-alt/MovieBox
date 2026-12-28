@@ -309,7 +309,7 @@ class MovieBoxParser:
         if token:
             h2["Authorization"] = "Bearer " + token
         body = json.dumps(
-            {"keyword": query, "page": page, "perPage": per_page, "subjectType": 0}
+            {"keyword": query, "page": page, "perPage": min(per_page, 8), "subjectType": 0}
         )
         r = await self.client.request_via_pool(
             "POST",
@@ -318,18 +318,23 @@ class MovieBoxParser:
             content=body.encode(),
         )
         if r.status_code in (403, 406):
-            # Retry with a small page and a short keyword: the H5 search endpoint
-            # rejects some long queries and large page sizes with 406.
-            short = " ".join(query.split()[:3]) if len(query.split()) > 3 else query
-            body = json.dumps(
-                {"keyword": short, "page": page, "perPage": min(per_page, 5), "subjectType": 0}
-            )
-            r = await self.client.request_via_pool(
-                "POST",
-                self.WEBSITE_BASE + "/wefeed-h5api-bff/subject/search",
-                headers=h2,
-                content=body.encode(),
-            )
+            # Retry with progressively shorter keywords and smaller page sizes:
+            # the H5 search endpoint rejects long queries and large pages with 406.
+            for short_words, pp in ((3, 5), (2, 3), (1, 3)):
+                short = " ".join(query.split()[:short_words]) if len(query.split()) > short_words else query
+                if not short.strip():
+                    continue
+                body = json.dumps(
+                    {"keyword": short, "page": page, "perPage": pp, "subjectType": 0}
+                )
+                r = await self.client.request_via_pool(
+                    "POST",
+                    self.WEBSITE_BASE + "/wefeed-h5api-bff/subject/search",
+                    headers=h2,
+                    content=body.encode(),
+                )
+                if r.status_code < 400:
+                    break
         if r.status_code >= 400:
             raise RuntimeError(f"H5 search status {r.status_code}")
         d = r.json()
