@@ -138,16 +138,16 @@ class MovieBoxClient:
         pool = get_pool()
         attempts = []
         if pool.should_use_proxy():
-            attempts = ["proxy"] * 3 + ["direct"]
+            attempts = ["proxy"] * 2 + ["direct"]
         else:
             attempts = ["direct"]
             if pool.has_proxies():
-                attempts += ["proxy"] * 3
+                attempts += ["proxy"] * 2
 
         last_exc = None
         last_resp = None
         tmo = timeout or settings.REQUEST_TIMEOUT
-        proxy_tmo = min(tmo, 6.0)
+        proxy_tmo = min(tmo, 3.5)
         waited_for_pool = False
         for kind in attempts:
             proxy = None
@@ -156,7 +156,7 @@ class MovieBoxClient:
                     proxy = pool.pick()
                 elif not waited_for_pool:
                     waited_for_pool = True
-                    proxy = await pool.wait_for_proxy(timeout=18.0)
+                    proxy = await pool.wait_for_proxy(timeout=6.0)
                 elif pool.has_proxies():
                     proxy = pool.pick()
                 if not proxy:

@@ -43,7 +43,7 @@ DEFAULT_SOURCES = [
     "https://raw.githubusercontent.com/clarketm/proxy-list/master/proxy-list-raw.txt",
 ]
 
-SAMPLE = 240
+SAMPLE = 300
 CONCURRENCY = 40
 BOOT_TARGET = 32
 REFRESH_DEADLINE = 28.0
