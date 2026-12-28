@@ -167,7 +167,7 @@ class MovieBoxClient:
         last_exc = None
         last_resp = None
         tmo = timeout or settings.REQUEST_TIMEOUT
-        proxy_tmo = min(tmo, 1.8)
+        proxy_tmo = min(tmo, 2.0)
         waited_for_pool = False
         for kind in attempts:
             proxy = None
