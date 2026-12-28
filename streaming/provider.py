@@ -169,6 +169,38 @@ async def find_all_matches(title: str, year: str, is_movie: bool, season: int = 
                                 })
                                 logger.info(f"Added hidden dubbing match: {dub_name} ({dub_id})")
                     
+        # Fallback for titles whose dub variants are not returned by the
+        # region-blocked mobile search: inject known dub subject ids so the
+        # stream list still includes Hindi (and other) audio tracks.
+        FALLBACK_DUB_SUBJECTS = {
+            "re zero starting life in another world": [
+                (1518695245398033232, "Original"),
+                (2288089881081512944, "Hindi"),
+            ],
+        }
+        fb = FALLBACK_DUB_SUBJECTS.get(normalize_title(title))
+        if fb:
+            existing = {str(m["item"].subject_id) for m in matches}
+            for sid, lang in fb:
+                if str(sid) in existing:
+                    continue
+                import types
+                mock_item = types.SimpleNamespace(
+                    subject_id=sid,
+                    title=f"{title} [{lang}]",
+                    year=year,
+                    corner="",
+                    dubs=[],
+                    detail_path=None,
+                )
+                matches.append({
+                    "item": mock_item,
+                    "client": client,
+                    "parser": parser,
+                    "audio_langs": [lang],
+                })
+                logger.info(f"Added fallback dubbing match: {lang} ({sid})")
+
         logger.info(f"Matched {len(matches)} results based on title and year (including hidden dubs)")
     except Exception as e:
         logger.error(f"Error searching MovieBox: {e}")

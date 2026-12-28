@@ -22,7 +22,12 @@ from logger import get_logger
 
 logger = get_logger("moviebox.proxypool")
 
-MOBILE_API = "https://api.inmoviebox.com"
+H5_API = "https://h5-api.aoneroom.com"
+H5_SITE = "https://moviebox01.com"
+H5_UA = (
+    "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/159.0.0.0 Mobile Safari/537.36"
+)
 POOL_FILE = Path(__file__).resolve().parent.parent / "moviebox_pool.json"
 SEED_FILE = Path(__file__).resolve().parent.parent / "moviebox_pool_seed.json"
 
@@ -50,45 +55,14 @@ BAD_DEAD = 90.0
 BAD_BLOCK = 300.0
 
 
-_probe_ident = None
-_probe_token = ("", 0.0)
-
-
-def _identity():
-    global _probe_ident
-    if _probe_ident is None:
-        from moviebox.crypto import generate_client_info_and_ua, random_spoofed_ip
-
-        ua, ci = generate_client_info_and_ua()
-        _probe_ident = (ua, ci, random_spoofed_ip())
-    return _probe_ident
-
-
-async def _probe_login() -> str:
-    global _probe_token
-    token, made = _probe_token
-    if token and time.time() - made < 300:
-        return token
-    from moviebox.crypto import build_signed_headers
-
-    ua, ci, ip = _identity()
-    url = MOBILE_API + "/wefeed-mobile-bff/user-api/visitor-login"
-    body = "{}"
-    headers = build_signed_headers(
-        method="POST", url=url, auth_token=None, client_info=ci,
-        user_agent=ua, spoofed_ip=ip, body=body,
-    )
-    try:
-        async with httpx.AsyncClient(timeout=6.0, trust_env=False) as c:
-            r = await c.post(url, headers=headers, content=body.encode())
-            if r.status_code >= 400:
-                return ""
-            tok = ((r.json().get("data") or {}).get("token")) or ""
-            if tok:
-                _probe_token = (tok, time.time())
-            return tok
-    except Exception:
-        return ""
+def _h5_headers() -> dict:
+    return {
+        "User-Agent": H5_UA,
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "Referer": H5_SITE + "/",
+        "Origin": H5_SITE,
+    }
 
 
 def _parse_proxy_list(text: str) -> list[str]:
@@ -103,43 +77,47 @@ def _parse_proxy_list(text: str) -> list[str]:
 
 
 async def _probe(proxy: str) -> int | None:
-    """Verify a proxy on the real mobile search flow. Require a Re:Zero hit so
-    only proxies from a region where the catalogue is available are kept."""
-    from moviebox.crypto import build_signed_headers
-
+    """Verify a proxy on the H5 search flow: token mint + search items."""
     t0 = time.time()
-    token = await _probe_login()
-    if not token:
-        return None
-    ua, ci, ip = _identity()
-    url = MOBILE_API + "/wefeed-mobile-bff/subject-api/search/v2"
-    body = json.dumps(
-        {"keyword": "Re: Zero", "page": 1, "perPage": 8, "subjectType": 0, "tabId": "All"}
-    )
-    headers = build_signed_headers(
-        method="POST", url=url, auth_token=token, client_info=ci,
-        user_agent=ua, spoofed_ip=ip, body=body,
-    )
     try:
         async with httpx.AsyncClient(
-            proxy=proxy, timeout=4.0, trust_env=False, follow_redirects=True
+            proxy=proxy, timeout=3.0, trust_env=False, follow_redirects=True
         ) as c:
-            r = await c.post(url, headers=headers, content=body.encode())
+            headers = _h5_headers()
+            r = await c.post(
+                H5_API + "/wefeed-h5api-bff/subject/search-suggest",
+                headers=headers,
+                content=b'{"keyword":"a","perPage":1}',
+            )
             if r.status_code >= 400:
                 return None
-            d = r.json()
+            tok = ""
+            try:
+                tok = json.loads(r.headers.get("x-user", "{}")).get("token", "")
+            except Exception:
+                tok = ""
+            if not tok:
+                return None
+            t1 = time.time()
+            h2 = _h5_headers()
+            h2["Authorization"] = "Bearer " + tok
+            r2 = await c.post(
+                H5_API + "/wefeed-h5api-bff/subject/search",
+                headers=h2,
+                content=json.dumps(
+                    {"keyword": "Inception", "page": 1, "perPage": 3, "subjectType": 0}
+                ).encode(),
+                timeout=3.5,
+            )
+            if r2.status_code >= 400:
+                return None
+            d = r2.json()
             if int(d.get("code") or 0) != 0:
                 return None
-            results = d.get("results") or []
-            subjects = results[0].get("subjects", []) if results else []
-            ok = any(
-                "re" in str(s.get("title", "")).lower()
-                and "zero" in str(s.get("title", "")).lower()
-                for s in subjects
-            )
-            if not ok:
+            items = ((d.get("data") or {}).get("items")) or []
+            if not items:
                 return None
-            return int((time.time() - t0) * 1000)
+            return int((time.time() - t1) * 1000)
     except Exception:
         return None
 
