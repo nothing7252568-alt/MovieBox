@@ -109,6 +109,7 @@ class MovieBoxParser:
             data: dict = {}
             try:
                 response = await self.client.request_via_pool("GET", url, headers=headers)
+                logger.info(f"PLAY attempt={attempt} status={response.status_code} code={response.json().get('code') if response.status_code==200 else None}")
                 if response.status_code == 200:
                     body = response.json()
                     if isinstance(body, dict) and body.get("code", 1) == 0:
