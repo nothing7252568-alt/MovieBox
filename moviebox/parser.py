@@ -111,8 +111,6 @@ class MovieBoxParser:
                 response = await self.client.request_via_pool("GET", url, headers=headers)
                 if response.status_code == 200:
                     body = response.json()
-                    if isinstance(body, dict):
-                        logger.info(f"Play resp {subject_id} se={se} ep={ep}: http=200 code={body.get('code')} streams={len((body.get('data') or {}).get('streams') or [])}")
                     if isinstance(body, dict) and body.get("code", 1) == 0:
                         data = body.get("data") or {}
                         if not isinstance(data, dict):
@@ -455,8 +453,7 @@ class MovieBoxParser:
                     files.append(vf)
                 if files:
                     return DownloadableFilesModel(pager=PagerModel(has_more=False), file_list=files)
-        except Exception as e:
-            logger.error(f"Play error {subject_id}: {e}")
+        except Exception:
             pass
 
         try:
