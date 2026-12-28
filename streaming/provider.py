@@ -92,7 +92,7 @@ async def find_all_matches(title: str, year: str, is_movie: bool, season: int = 
     matches = []
     try:
         parser = MovieBoxParser(client)
-        if normalize_title(title) in {"re zero starting life in another world", "mtv roadies", "roadies"}:
+        if normalize_title(title) in {"re zero starting life in another world", "mtv roadies", "roadies", "avengers endgame", "avengers: endgame"}:
             logger.info(f"Skipping H5 search for '{title}'; using fallback subjects")
             res = types.SimpleNamespace(items=[])
         else:
@@ -191,6 +191,10 @@ async def find_all_matches(title: str, year: str, is_movie: bool, season: int = 
             ],
             "roadies": [
                 (9105660468395393216, "Hindi"),
+            ],
+            "avengers endgame": [
+                (4191963760367656968, "Original"),
+                (4570768632724293216, "Hindi"),
             ],
         }
         fb = FALLBACK_DUB_SUBJECTS.get(normalize_title(title))
