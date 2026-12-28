@@ -233,7 +233,14 @@ class MovieBoxParser:
         # the gateway timeout. Dub variants are restored via fallback subject
         # ids in streaming/provider.py.
         if get_pool().direct_blocked:
-            return await self.search_h5(query, is_movie, page, per_page)
+            last_exc = None
+            for _ in range(3):
+                try:
+                    return await self.search_h5(query, is_movie, page, per_page)
+                except Exception as exc:
+                    last_exc = exc
+                    await asyncio.sleep(0.2)
+            raise last_exc
         try:
             return await self._search_mobile(query, is_movie, page, per_page)
         except Exception as exc:
