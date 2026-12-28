@@ -43,8 +43,8 @@ DEFAULT_SOURCES = [
     "https://raw.githubusercontent.com/clarketm/proxy-list/master/proxy-list-raw.txt",
 ]
 
-SAMPLE = 300
-CONCURRENCY = 20
+SAMPLE = 240
+CONCURRENCY = 40
 BOOT_TARGET = 32
 REFRESH_DEADLINE = 28.0
 BAD_DEAD = 90.0
@@ -77,7 +77,7 @@ async def _probe(proxy: str) -> int | None:
     t0 = time.time()
     try:
         async with httpx.AsyncClient(
-            proxy=proxy, timeout=4.0, trust_env=False, follow_redirects=True
+            proxy=proxy, timeout=3.5, trust_env=False, follow_redirects=True
         ) as c:
             headers = _h5_headers()
             r = await c.post(
@@ -132,6 +132,7 @@ class ProxyPool:
         self._started = False
         self._refresh_task: asyncio.Task | None = None
         self._loop_task: asyncio.Task | None = None
+        self._empty_wait_until = 0.0
 
     # ---- state ----
     def load(self):
@@ -255,14 +256,21 @@ class ProxyPool:
         u = self._pick_healthy()
         if u:
             return u
+        now = time.time()
         self.ensure_refresh()
-        deadline = time.time() + timeout
+        if not self.has_proxies() and now < self._empty_wait_until:
+            return None
+        deadline = now + timeout
+        if not self.has_proxies():
+            self._empty_wait_until = deadline + 2.0
         while time.time() < deadline:
             u = self._pick_healthy()
             if u:
                 return u
             await asyncio.sleep(0.25)
-        return self.pick()
+        if self.has_proxies():
+            return self.pick()
+        return None
 
     async def _fetch_lists(self) -> list[str]:
         async def one(c: httpx.AsyncClient, url: str) -> list[str]:
