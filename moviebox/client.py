@@ -1,3 +1,4 @@
+import asyncio
 import json
 import time
 from typing import Any, Dict, Optional, Tuple
@@ -166,7 +167,7 @@ class MovieBoxClient:
         last_exc = None
         last_resp = None
         tmo = timeout or settings.REQUEST_TIMEOUT
-        proxy_tmo = min(tmo, 1.5)
+        proxy_tmo = min(tmo, 1.8)
         waited_for_pool = False
         for kind in attempts:
             proxy = None
@@ -184,9 +185,12 @@ class MovieBoxClient:
             t0 = time.time()
             try:
                 if method == "GET":
-                    resp = await client.get(url, headers=headers, timeout=proxy_tmo if proxy else tmo)
+                    call = client.get(url, headers=headers, timeout=proxy_tmo if proxy else tmo)
                 else:
-                    resp = await client.post(url, headers=headers, content=content, timeout=proxy_tmo if proxy else tmo)
+                    call = client.post(url, headers=headers, content=content, timeout=proxy_tmo if proxy else tmo)
+                # Hard cap the whole attempt: httpx timeouts apply per phase,
+                # so a hanging proxy can otherwise take several times longer.
+                resp = await asyncio.wait_for(call, timeout=proxy_tmo if proxy else tmo)
             except Exception as exc:
                 last_exc = exc
                 if proxy:

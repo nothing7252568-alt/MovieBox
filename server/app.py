@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import json
 import sys
 from pathlib import Path
 
@@ -38,6 +39,28 @@ async def _refresh_token_once() -> bool:
     )
     try:
         ok = await client._login()
+        # Check direct mobile search once. Cloud IPs get 406 there; mark that
+        # early so the first card request goes straight to H5 search.
+        if ok:
+            try:
+                from moviebox.crypto import build_signed_headers
+
+                url = client.active_base + "/wefeed-mobile-bff/subject-api/search/v2"
+                body = json.dumps(
+                    {"keyword": "Inception", "page": 1, "perPage": 1, "subjectType": 0, "tabId": "All"}
+                )
+                headers = build_signed_headers(
+                    method="POST", url=url, auth_token=client.runtime_token,
+                    client_info=client.client_info, user_agent=client.user_agent,
+                    spoofed_ip=client.spoofed_ip, body=body,
+                )
+                probe = await client.client.post(
+                    url, headers=headers, content=body.encode(), timeout=6.0
+                )
+                if probe.status_code in (403, 406, 407):
+                    get_pool().direct_blocked = True
+            except Exception as exc:
+                logger.debug(f"Search block probe failed: {exc}")
         # Warm the H5 API too: search and streams use the H5 endpoint.
         try:
             await MovieBoxParser(client)._ensure_h5_token()

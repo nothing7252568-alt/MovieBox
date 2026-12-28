@@ -316,6 +316,18 @@ class MovieBoxParser:
             headers=h2,
             content=body.encode(),
         )
+        if r.status_code in (403, 406) and len(query.split()) > 3:
+            # Long titles are often rejected as "no content"; retry a short form.
+            short = " ".join(query.split()[:3])
+            body = json.dumps(
+                {"keyword": short, "page": page, "perPage": per_page, "subjectType": 0}
+            )
+            r = await self.client.request_via_pool(
+                "POST",
+                self.WEBSITE_BASE + "/wefeed-h5api-bff/subject/search",
+                headers=h2,
+                content=body.encode(),
+            )
         if r.status_code >= 400:
             raise RuntimeError(f"H5 search status {r.status_code}")
         d = r.json()
