@@ -47,6 +47,19 @@ def _client_for_proxy(proxy: str | None, fallback: httpx.AsyncClient) -> httpx.A
     return client
 
 
+def _looks_blocked(resp: httpx.Response) -> bool:
+    """Detect IP blocks that come as HTTP 200 with a body code."""
+    if resp.status_code in (403, 406, 407, 429):
+        return True
+    try:
+        if "json" in resp.headers.get("content-type", ""):
+            data = resp.json()
+            return isinstance(data, dict) and data.get("code") in (403, 406, 407, 429)
+    except Exception:
+        return False
+    return False
+
+
 class MovieBoxClient:
     def __init__(self):
         self.host_pool = HOST_POOL
@@ -153,7 +166,7 @@ class MovieBoxClient:
         last_exc = None
         last_resp = None
         tmo = timeout or settings.REQUEST_TIMEOUT
-        proxy_tmo = min(tmo, 2.0)
+        proxy_tmo = min(tmo, 1.5)
         waited_for_pool = False
         for kind in attempts:
             proxy = None
@@ -180,16 +193,17 @@ class MovieBoxClient:
                     pool.mark_bad(proxy, "dead")
                 continue
 
+            blocked = _looks_blocked(resp)
             if proxy:
-                if resp.status_code in (403, 406, 407, 429) or resp.status_code >= 500:
-                    pool.mark_bad(proxy, "block" if resp.status_code in (403, 406, 407) else "dead")
+                if blocked or resp.status_code >= 500:
+                    pool.mark_bad(proxy, "block" if blocked else "dead")
                     last_resp = resp
                     continue
                 pool.mark_good(proxy, int((time.time() - t0) * 1000))
                 return resp
             else:
-                pool.note_direct(resp.status_code)
-                if resp.status_code in (403, 406, 407, 429) or resp.status_code >= 500:
+                pool.note_direct(406 if blocked else resp.status_code)
+                if blocked or resp.status_code >= 500:
                     last_resp = resp
                     continue
                 return resp
@@ -249,6 +263,13 @@ class MovieBoxClient:
                     if response.status_code not in retry_statuses:
                         self.active_base = base
                         return base, response
+                    if get_pool().should_use_proxy():
+                        # The block is host-agnostic and the proxy path was
+                        # already tried inside request_via_pool. Trying the
+                        # other hosts would only add 3 proxy timeouts each.
+                        raise RuntimeError(
+                            f"Blocked for {path_and_query} (status {response.status_code})"
+                        )
                 except httpx.TransportError as exc:
                     last_exception = exc
             
