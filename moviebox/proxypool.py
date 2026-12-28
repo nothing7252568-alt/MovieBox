@@ -188,11 +188,12 @@ class ProxyPool:
         return self.direct_blocked and bool(self.proxies)
 
     def note_direct(self, status: int):
+        # Once the platform answers a content call with a block status, keep
+        # using the proxy pool. A successful direct login does not mean the
+        # search endpoints are reachable directly.
         if status in (403, 406, 407):
             self.direct_blocked = True
             self.ensure_refresh()
-        elif status == 200:
-            self.direct_blocked = False
 
     def mark_good(self, u: str, ms: int):
         if not u:

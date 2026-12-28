@@ -139,8 +139,11 @@ class MovieBoxClient:
         from moviebox.proxypool import get_pool
 
         pool = get_pool()
+        # Login/tab bootstrap work directly from datacenter hosts; only the
+        # content endpoints are IP/region blocked. Prefer direct for those two.
+        prefer_direct = ("/user-api/visitor-login" in url) or ("/tab-operating" in url)
         attempts = []
-        if pool.should_use_proxy():
+        if pool.should_use_proxy() and not prefer_direct:
             attempts = ["proxy"] * 3 + ["direct"]
         else:
             attempts = ["direct"]
