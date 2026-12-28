@@ -119,7 +119,7 @@ async def lifespan(app: FastAPI):
         logger.debug(f"Initial API warm-up failed: {exc}")
     # Give the pool a moment to find one usable egress before the first stream.
     try:
-        await asyncio.wait_for(pool.wait_for_proxy(timeout=8), timeout=9)
+        await asyncio.wait_for(pool.wait_for_proxy(timeout=5), timeout=6)
     except Exception as exc:
         logger.debug(f"Proxy warm-up failed: {exc}")
     tasks = [

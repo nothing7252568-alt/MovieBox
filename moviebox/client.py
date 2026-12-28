@@ -158,7 +158,7 @@ class MovieBoxClient:
         prefer_direct = ("/user-api/visitor-login" in url) or ("/tab-operating" in url)
         attempts = []
         if pool.should_use_proxy() and not prefer_direct:
-            attempts = ["proxy"] * 3 + ["direct"]
+            attempts = ["proxy"] * 2 + ["direct"]
         else:
             attempts = ["direct"]
             if pool.has_proxies():
