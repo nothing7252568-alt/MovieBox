@@ -29,6 +29,7 @@ H5_UA = (
     "(KHTML, like Gecko) Chrome/159.0.0.0 Mobile Safari/537.36"
 )
 POOL_FILE = Path(__file__).resolve().parent.parent / "moviebox_pool.json"
+SEED_FILE = Path(__file__).resolve().parent.parent / "moviebox_pool_seed.json"
 
 DEFAULT_SOURCES = [
     "https://api.proxyscrape.com/v4/free-proxy-list/get"
@@ -139,8 +140,11 @@ class ProxyPool:
         if self._loaded:
             return
         self._loaded = True
-        try:
-            arr = json.loads(POOL_FILE.read_text(encoding="utf-8"))
+        for path in (SEED_FILE, POOL_FILE):
+            try:
+                arr = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
             for x in arr if isinstance(arr, list) else []:
                 raw = str((x or {}).get("px") if isinstance(x, dict) else (x or "")).strip()
                 if not raw:
@@ -150,8 +154,8 @@ class ProxyPool:
                     self.proxies.append(u)
                 if isinstance(x, dict) and x.get("ms"):
                     self.stats.setdefault(u, {"ok": 0, "fail": 0, "lat": None})["lat"] = int(x["ms"])
-        except Exception:
-            pass
+        if self.proxies:
+            self.sticky = (self.proxies[0], time.time() + 45)
 
     def save(self):
         try:

@@ -326,110 +326,40 @@ async def health_check():
     return {"status": "healthy"}
 
 
-@app.get("/diag/h5b")
-async def diag_h5b():
-    import json as _json
-    import time as _time
-    import uuid as _uuid
-    out = {}
-    base = "https://h5-api.aoneroom.com"
-    site = "https://moviebox01.com"
-    ua = (
-        "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/159.0.0.0 Mobile Safari/537.36"
+
+@app.get("/diag/mob")
+async def diag_mob():
+    from moviebox.crypto import (
+        build_signed_headers,
+        generate_client_info_and_ua,
+        random_spoofed_ip,
     )
-    headers = {
-        "Accept": "application/json",
-        "Referer": site + "/",
-        "Origin": site,
-        "User-Agent": ua,
-        "Accept-Language": "en",
-        "sec-ch-ua": '"Chromium";v="159", "Not/A)Brand";v="8"',
-        "sec-ch-ua-mobile": "?1",
-        "sec-ch-ua-platform": '"Android"',
-        "sec-fetch-dest": "empty",
-        "sec-fetch-mode": "cors",
-        "sec-fetch-site": "cross-site",
-        "x-client-info": '{"timezone":"Asia/Kolkata"}',
-        "x-no-high-risk-restrict": "0",
-        "x-request-lang": "en",
-        "x-vip-restrict": "0",
-        "x-u-aid": str(_uuid.uuid4()),
-        "x-fetc-url": b"h5sec\xa0",
-        "x-fetch-thief": b"everyday\xa0",
-    }
+    ua, ci = generate_client_info_and_ua()
+    out = {}
     hosts = [
-        "https://h5-api.aoneroom.com",
-        "https://h5-api.inmoviebox.com",
-        "https://h5-api.inprovider.com",
-        "https://h5-api6.aoneroom.com",
         "https://api.inmoviebox.com",
+        "https://api.aoneroom.com",
+        "https://api6.aoneroom.com",
+        "https://api.inprovider.com",
     ]
     async with httpx.AsyncClient(timeout=10, trust_env=False) as c:
-        results = {}
         for host in hosts:
-            item = {}
-            try:
-                hs = dict(headers)
-                hs["Content-Type"] = "application/json"
-                r = await c.post(
-                    host + "/wefeed-h5api-bff/subject/search-suggest",
-                    headers=hs,
-                    content=b'{"keyword":"a","perPage":1}',
-                )
-                item["suggest"] = r.status_code
-                tok = ""
-                try:
-                    tok = _json.loads(r.headers.get("x-user", "{}")).get("token", "")
-                except Exception:
-                    pass
-                item["tok"] = bool(tok)
-                if tok:
-                    h2 = dict(headers)
-                    h2["Content-Type"] = "application/json"
-                    h2["Authorization"] = "Bearer " + tok
-                    r2 = await c.post(
-                        host + "/wefeed-h5api-bff/subject/search",
-                        headers=h2,
-                        content=_json.dumps(
-                            {"keyword": "Inception", "page": 1, "perPage": 5, "subjectType": 0}
-                        ).encode(),
-                    )
-                    item["search"] = r2.status_code
-                    try:
-                        d2 = r2.json()
-                        item["items"] = len((d2.get("data") or {}).get("items") or [])
-                    except Exception:
-                        item["head"] = r2.text[:80]
-            except Exception as e:
-                item["err"] = str(e)[:100]
-            results[host] = item
-        # Also try spoofed Indian IP headers on the main host.
-        try:
-            hs = dict(headers)
-            hs["Content-Type"] = "application/json"
-            hs["X-Forwarded-For"] = "103.87.100.5"
-            hs["X-Real-IP"] = "103.87.100.5"
-            r = await c.post(
-                base + "/wefeed-h5api-bff/subject/search-suggest",
-                headers=hs,
-                content=b'{"keyword":"a","perPage":1}',
+            url = host + "/wefeed-mobile-bff/user-api/visitor-login"
+            h = build_signed_headers(
+                method="POST",
+                url=url,
+                body="{}",
+                auth_token=None,
+                client_info=ci,
+                user_agent=ua,
+                spoofed_ip=random_spoofed_ip(),
             )
-            tok = _json.loads(r.headers.get("x-user", "{}")).get("token", "")
-            if tok:
-                h2 = dict(hs)
-                h2["Authorization"] = "Bearer " + tok
-                r2 = await c.post(
-                    base + "/wefeed-h5api-bff/subject/search",
-                    headers=h2,
-                    content=_json.dumps(
-                        {"keyword": "Inception", "page": 1, "perPage": 5, "subjectType": 0}
-                    ).encode(),
-                )
-                results["spoof-ip"] = {"search": r2.status_code, "head": r2.text[:100]}
-        except Exception as e:
-            results["spoof-ip"] = {"err": str(e)[:100]}
-    return results
+            try:
+                r = await c.post(url, headers=h, content=b"{}")
+                out[host] = {"status": r.status_code, "body": r.text[:140]}
+            except Exception as e:
+                out[host] = {"err": repr(e)[:120]}
+    return out
 
 
 if __name__ == "__main__":

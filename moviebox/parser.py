@@ -248,7 +248,10 @@ class MovieBoxParser:
 
             data["items"] = items
             return SearchResultsModel.model_validate(data)
-        except Exception:
+        except ValueError:
+            # API-level failure on search/v2: retry the legacy search endpoint.
+            # Transport exhaustion (RuntimeError) is not retried here, which
+            # keeps a blocked/slow attempt from doubling the request time.
             payload.pop("tabId", None)
             data = await self.client.post("/wefeed-mobile-bff/subject-api/search", payload)
 

@@ -24,6 +24,11 @@ from streaming.cards import build_cards, highest_quality_per_language
 
 router = APIRouter()
 
+# Short in-memory cache for stream listings (resolved cards).
+_STREAM_CACHE: dict[tuple, tuple[float, dict]] = {}
+_STREAM_CACHE_TTL = 600.0
+_STREAM_CACHE_MAX = 400
+
 STREAM_PROXY_UA = (
     "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/159.0.0.0 Mobile Safari/537.36"
@@ -241,6 +246,11 @@ async def handle_stream(type: str, id: str, config_str: str, request: Request | 
     if type not in ["movie", "series"]:
         raise HTTPException(status_code=404, detail="Unsupported type")
 
+    cache_key = (type, id, config_str or "")
+    cached = _STREAM_CACHE.get(cache_key)
+    if cached is not None and (time.time() - cached[0]) < _STREAM_CACHE_TTL:
+        return cached[1]
+
     config = parse_config(config_str)
     min_res = config.get("resolution", "all")
     layout = config.get("layout", "cinematic")
@@ -337,4 +347,9 @@ async def handle_stream(type: str, id: str, config_str: str, request: Request | 
                 # Proxied HTTPS MP4 is web-ready, so the Web player can play it too.
                 bh["notWebReady"] = False
 
-    return {"streams": filtered}
+    result = {"streams": filtered}
+    if filtered:
+        if len(_STREAM_CACHE) >= _STREAM_CACHE_MAX:
+            _STREAM_CACHE.clear()
+        _STREAM_CACHE[cache_key] = (time.time(), result)
+    return result
